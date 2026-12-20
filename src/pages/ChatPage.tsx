@@ -8,12 +8,17 @@ import {
   type ChatMessage,
   type ChatSession,
 } from "../services/chatStorage";
-import { chatWithGeminiResult, BARISTA_SYSTEM_PROMPT } from "../services/gemini";
+import {
+  chatWithGeminiResult,
+  BARISTA_SYSTEM_PROMPT,
+  GUEST_AI_LIMIT_MESSAGE,
+  isGuestAiLimitError,
+} from "../services/gemini";
 import { TagChip, TagEditor } from "../components/tags";
 import LiveBrewCoachDock from "../components/LiveBrewCoachDock";
 import { getCurrentUser } from "aws-amplify/auth";
 
-const client = generateClient<Schema>();
+const client = generateClient<Schema>({ authMode: "userPool" });
 
 /** Render basic markdown: **bold**, bullet lines, headings */
 function FormattedMessage({ content }: { content: string }) {
@@ -89,6 +94,7 @@ export default function ChatPage() {
   // Cache of resolved S3 presigned URLs: messageId → url
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
   const [equipmentPrompt, setEquipmentPrompt] = useState<string | null>(null);
+  const [guestLimitReached, setGuestLimitReached] = useState(false);
 
   // Journal linking state
   const [linkedJournalEntry, setLinkedJournalEntry] = useState<Schema["BrewJournal"]["type"] | null>(null);
@@ -429,10 +435,14 @@ export default function ChatPage() {
       setMessages((prev) => [...prev, assistantMsg]);
       await chatStorage.addMessage(session.id, assistantMsg);
       return response.text;
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Gemini error:", err);
-      const message = err?.message?.includes("3 free AI chats")
-        ? err.message
+      const hitGuestLimit = isGuestAiLimitError(err);
+      if (hitGuestLimit) {
+        setGuestLimitReached(true);
+      }
+      const message = hitGuestLimit
+        ? GUEST_AI_LIMIT_MESSAGE
         : "Sorry, I'm having trouble connecting right now. Please try again.";
       const errorMsg: ChatMessage = {
         id: (Date.now() + 1).toString(),
@@ -762,6 +772,17 @@ export default function ChatPage() {
 
         {/* Input */}
         <div className="border-t border-base-200 bg-base-100 p-3">
+          {guestLimitReached && (
+            <div className="max-w-2xl mx-auto mb-3 rounded-xl border border-warning/40 bg-warning/10 px-4 py-3 text-sm">
+              <p className="font-medium text-base-content">{GUEST_AI_LIMIT_MESSAGE}</p>
+              <p className="text-base-content/70 mt-1">
+                Sign in or create an account to keep chatting without the daily guest limit.
+              </p>
+              <a href="/" className="btn btn-primary btn-sm mt-3">
+                Sign in or create an account
+              </a>
+            </div>
+          )}
           <div className="max-w-2xl mx-auto flex gap-2 items-end">
             <textarea
               ref={inputRef}

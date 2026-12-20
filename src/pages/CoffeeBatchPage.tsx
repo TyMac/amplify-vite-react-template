@@ -7,7 +7,7 @@ import { batchColor } from "../services/coffeeBatch";
 import { useTimezone, formatInTimezone } from "../contexts/TimezoneContext";
 import ScoreWheel from "../components/ScoreWheel";
 
-const client = generateClient<Schema>();
+const client = generateClient<Schema>({ authMode: "userPool" });
 
 type Batch = Schema["CoffeeBatch"]["type"];
 type Entry = Schema["BrewJournal"]["type"];

@@ -61,7 +61,11 @@ const schema = a.schema({
       isActive: a.boolean().default(true),
     })
     .secondaryIndexes((index) => [index("category"), index("asin")])
-    .authorization((allow) => [allow.publicApiKey()]),
+    .authorization((allow) => [
+      allow.publicApiKey(),
+      allow.guest(),
+      allow.authenticated(),
+    ]),
 
   // ============================================
   // BREW APPROACHES - Complete brewing methods
@@ -109,7 +113,11 @@ const schema = a.schema({
       isActive: a.boolean().default(true),
     })
     .secondaryIndexes((index) => [index("slug"), index("flavorGoal")])
-    .authorization((allow) => [allow.publicApiKey()]),
+    .authorization((allow) => [
+      allow.publicApiKey(),
+      allow.guest(),
+      allow.authenticated(),
+    ]),
 
   // ============================================
   // COFFEE PROFILES - Coffee characteristics
@@ -146,7 +154,11 @@ const schema = a.schema({
       suggestedApproaches: a.string().array(), // approach slugs
     })
     .secondaryIndexes((index) => [index("slug"), index("processing")])
-    .authorization((allow) => [allow.publicApiKey()]),
+    .authorization((allow) => [
+      allow.publicApiKey(),
+      allow.guest(),
+      allow.authenticated(),
+    ]),
 
   // ============================================
   // USER PREFERENCES - Track user's setup
@@ -182,7 +194,11 @@ const schema = a.schema({
       clickedProducts: a.string().array(), // for conversion tracking
     })
     .secondaryIndexes((index) => [index("userId")])
-    .authorization((allow) => [allow.publicApiKey()]),
+    .authorization((allow) => [
+      allow.publicApiKey(),
+      allow.guest(),
+      allow.authenticated(),
+    ]),
 
   // ============================================
   // RECOMMENDATION LOG - Track what we suggest
@@ -206,7 +222,11 @@ const schema = a.schema({
 
       timestamp: a.datetime(),
     })
-    .authorization((allow) => [allow.publicApiKey()]),
+    .authorization((allow) => [
+      allow.publicApiKey(),
+      allow.guest(),
+      allow.authenticated(),
+    ]),
 
   // ============================================
   // AI USAGE LIMITS - Anonymous daily quota tracking
@@ -240,6 +260,7 @@ const schema = a.schema({
     .secondaryIndexes((index) => [index("userId"), index("deviceId")])
     .authorization((allow) => [
       allow.publicApiKey().to(["create", "read", "update", "delete"]),
+      allow.guest().to(["create", "read", "update", "delete"]),
       allow.owner(),
     ]),
 
@@ -274,6 +295,7 @@ const schema = a.schema({
     .secondaryIndexes((index) => [index("userId")])
     .authorization((allow) => [
       allow.publicApiKey().to(["create", "read", "update", "delete"]),
+      allow.guest().to(["create", "read", "update", "delete"]),
       allow.owner(),
     ]),
 
@@ -355,6 +377,7 @@ const schema = a.schema({
     .secondaryIndexes((index) => [index("userId"), index("coffeeBatchId")])
     .authorization((allow) => [
       allow.publicApiKey().to(["create", "read", "update", "delete"]),
+      allow.guest().to(["create", "read", "update", "delete"]),
       allow.owner(),
     ]),
 
@@ -393,7 +416,11 @@ const schema = a.schema({
       maxOutputTokens: a.integer(), // optional override; normal chat defaults lower, recipe generation asks for more
     })
     .returns(a.string()) // JSON response
-    .authorization((allow) => [allow.publicApiKey(), allow.authenticated()])
+    .authorization((allow) => [
+      allow.guest(),
+      allow.authenticated(),
+      allow.publicApiKey(),
+    ])
     .handler(a.handler.function(geminiApi)),
 
   geminiVision: a
@@ -403,7 +430,11 @@ const schema = a.schema({
       prompt: a.string(),
     })
     .returns(a.string()) // JSON response
-    .authorization((allow) => [allow.publicApiKey()])
+    .authorization((allow) => [
+      allow.guest(),
+      allow.authenticated(),
+      allow.publicApiKey(),
+    ])
     .handler(a.handler.function(geminiApi)),
 
   extractJournalFields: a
@@ -412,7 +443,11 @@ const schema = a.schema({
       messages: a.string().array().required(), // JSON stringified messages
     })
     .returns(a.string()) // JSON response with extracted fields
-    .authorization((allow) => [allow.publicApiKey()])
+    .authorization((allow) => [
+      allow.guest(),
+      allow.authenticated(),
+      allow.publicApiKey(),
+    ])
     .handler(a.handler.function(geminiApi)),
 });
 
@@ -423,7 +458,9 @@ export const data = defineData({
   authorizationModes: {
     defaultAuthorizationMode: "apiKey",
     apiKeyAuthorizationMode: {
-      expiresInDays: 30,
+      // AppSync API keys max out at 365 days. Keep this as a fallback for
+      // older clients that still send apiKey while guest IAM is rolled out.
+      expiresInDays: 365,
     },
   },
 });

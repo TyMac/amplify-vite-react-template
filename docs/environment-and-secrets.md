@@ -73,7 +73,7 @@ Defined in `amplify/function/gemini-api/resource.ts`; details and routing behavi
 | `GEMMA4_VISION_TIMEOUT_MS` | Max time to wait for OpenAI-compatible vision before fallback |
 | `STORAGE_BUCKET_NAME` | Added in `amplify/backend.ts` from Amplify-managed S3 bucket name |
 | `AI_USAGE_LIMIT_TABLE_NAME` | Added in `amplify/backend.ts` from Amplify-managed DynamoDB table name |
-| `ANONYMOUS_DAILY_CHAT_LIMIT` | Optional handler override; defaults to `3` if not set |
+| `ANONYMOUS_DAILY_CHAT_LIMIT` | Optional handler override; defaults to `5` if not set |
 
 ## Setting secrets for Amplify
 

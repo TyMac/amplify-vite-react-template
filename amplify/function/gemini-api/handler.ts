@@ -1,5 +1,6 @@
 import { GoogleAuth } from 'google-auth-library';
 import { DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
+import { getAnonymousQuotaKey, isAuthenticatedAppSyncRequest } from './requestAuth';
 
 // Declare process global for TypeScript
 declare const process: { env: Record<string, string | undefined> };
@@ -51,7 +52,7 @@ const GEMINI_VISION_FALLBACK_LOCATIONS = (process.env.GEMINI_VISION_FALLBACK_LOC
   .map((location) => location.trim())
   .filter((location, index, locations) => location && locations.indexOf(location) === index);
 const AI_USAGE_LIMIT_TABLE_NAME = process.env.AI_USAGE_LIMIT_TABLE_NAME;
-const ANONYMOUS_DAILY_CHAT_LIMIT = Number(process.env.ANONYMOUS_DAILY_CHAT_LIMIT || 3);
+const ANONYMOUS_DAILY_CHAT_LIMIT = Number(process.env.ANONYMOUS_DAILY_CHAT_LIMIT || 5);
 
 const dynamoDb = new DynamoDBClient({});
 
@@ -227,19 +228,11 @@ async function callOpenAICompatible(payload: any, options?: { forceVertex?: bool
 
 class AnonymousDailyLimitError extends Error {
   constructor(public readonly limit: number) {
-    super(`Anonymous daily AI chat limit reached (${limit}/day)`);
+    super(
+      `Anonymous daily AI chat limit reached (${limit}/day). Unauthenticated users are limited to ${limit} AI prompts per day. Create an account or sign in to continue.`
+    );
     this.name = 'AnonymousDailyLimitError';
   }
-}
-
-function isAuthenticatedAppSyncRequest(event: any): boolean {
-  const identity = event?.identity;
-  return Boolean(
-    identity?.sub ||
-    identity?.username ||
-    identity?.claims?.sub ||
-    identity?.resolverContext?.sub
-  );
 }
 
 function getUtcDateKey(now = new Date()): string {
@@ -251,22 +244,17 @@ function getTtlEpochSeconds(now = new Date()): number {
   return Math.floor(now.getTime() / 1000) + 7 * 24 * 60 * 60;
 }
 
-function sanitizeDeviceId(deviceId: string): string {
-  return deviceId.trim().slice(0, 160);
-}
-
 async function enforceAnonymousDailyChatLimit(args: { deviceId?: string }, event: any) {
   if (isAuthenticatedAppSyncRequest(event)) {
     return;
   }
 
   if (!AI_USAGE_LIMIT_TABLE_NAME) {
-    console.warn('AI usage limit table not configured; allowing anonymous chat request');
+    console.warn('AI usage limit table not configured; allowing anonymous AI request');
     return;
   }
 
-  const sanitizedDeviceId = sanitizeDeviceId(args.deviceId || '');
-  const deviceId = sanitizedDeviceId || 'unknown-device';
+  const deviceId = getAnonymousQuotaKey(args, event);
   const today = getUtcDateKey();
   const identityKey = `anon:${deviceId}`;
   const identityDate = `${identityKey}#${today}`;
@@ -421,7 +409,11 @@ export async function handler(event: any) {
     fieldName,
     argumentKeys: Object.keys(args || {}),
     requestId: event.request?.headers?.['x-amzn-requestid'] || event.requestContext?.requestId,
-    identityType: event.identity?.claims ? 'cognito' : event.identity ? 'appsync' : 'unknown',
+    identityType: isAuthenticatedAppSyncRequest(event)
+      ? 'authenticated'
+      : event.identity
+        ? 'guest'
+        : 'apiKeyOrUnknown',
   }), null, 2));
 
   try {
@@ -429,8 +421,10 @@ export async function handler(event: any) {
       case 'gemmaChat':
         return await gemmaChat(args, event);
       case 'geminiVision':
+        await enforceAnonymousDailyChatLimit(args, event);
         return await geminiVision(args);
       case 'extractJournalFields':
+        await enforceAnonymousDailyChatLimit(args, event);
         return await extractJournalFields(args);
       default:
         console.error('Unknown field:', fieldName);

@@ -1,7 +1,7 @@
 import { generateClient } from "aws-amplify/api";
 import type { Schema } from "../../amplify/data/resource";
 
-const client = generateClient<Schema>();
+const client = generateClient<Schema>({ authMode: "userPool" });
 
 // Deterministic color palette — warm, coffee-toned
 const BATCH_COLORS = [

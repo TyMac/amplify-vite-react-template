@@ -14,6 +14,12 @@ const backend = defineBackend({
   storage,
 });
 
+// Amplify Gen 2 enables Cognito Identity Pool guest access by default.
+// Keep it explicit so logged-out clients can use identityPool instead of
+// a static AppSync API key.
+const { cfnIdentityPool } = backend.auth.resources.cfnResources;
+cfnIdentityPool.allowUnauthenticatedIdentities = true;
+
 // Configure DynamoDB Tables
 const chatSessionTable =
   backend.data.resources.cfnResources.amplifyDynamoDbTables["ChatSession"];

@@ -5,7 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { useTimezone } from "../contexts/TimezoneContext";
 import type { Schema } from "../../amplify/data/resource";
 
-const client = generateClient<Schema>();
+const client = generateClient<Schema>({ authMode: "userPool" });
 
 // Equipment options (shared with barista-mobile)
 const GRINDERS = ["None","Baratza Encore","Baratza Virtuoso+","1Zpresso JX-Pro","1Zpresso ZP6 S","1Zpresso K-Ultra","Comandante C40","Fellow Ode","Timemore Chestnut","Other"];
