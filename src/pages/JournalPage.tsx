@@ -11,7 +11,7 @@ import JournalPhotoGallery from "../components/JournalPhotoGallery";
 import JournalRecipeGallery from "../components/JournalRecipeGallery";
 import JournalCalendar from "../components/JournalCalendar";
 
-const client = generateClient<Schema>();
+const client = generateClient<Schema>({ authMode: "userPool" });
 
 const STORAGE_KEY = "journal_last_entry";
 

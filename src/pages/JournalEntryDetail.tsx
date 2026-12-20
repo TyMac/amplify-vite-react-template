@@ -7,7 +7,7 @@ import ScoreWheel from "../components/ScoreWheel";
 import { TagChip } from "../components/tags";
 import { useTimezone } from "../contexts/TimezoneContext";
 
-const client = generateClient<Schema>();
+const client = generateClient<Schema>({ authMode: "userPool" });
 
 function formatDate(dateStr: string | null | undefined, timezone: string): string {
   if (!dateStr) return "";

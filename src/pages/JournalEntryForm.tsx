@@ -9,7 +9,7 @@ import { extractJournalFieldsFromChat } from "../services/gemini";
 import { TAG_SUGGESTIONS } from "../components/tags";
 import { upsertBatch, findBatch } from "../services/coffeeBatch";
 
-const client = generateClient<Schema>();
+const client = generateClient<Schema>({ authMode: "userPool" });
 
 type BrewJournalInput = Parameters<typeof client.models.BrewJournal.create>[0];
 

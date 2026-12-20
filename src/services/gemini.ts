@@ -7,7 +7,12 @@ import { generateClient } from "aws-amplify/data";
 import { getCurrentUser } from "aws-amplify/auth";
 import type { Schema } from "../../amplify/data/resource";
 
-type AuthMode = "apiKey" | "userPool";
+type AuthMode = "apiKey" | "userPool" | "identityPool";
+
+type GraphqlResult<T> = {
+  data?: T | null;
+  errors?: { message?: string; errorType?: string }[];
+};
 
 export interface AiTextResult {
   text: string;
@@ -38,7 +43,7 @@ export function getModelDisplayLabel(metadata: { modelUsed?: unknown; providerUs
 
 const clients: Partial<Record<AuthMode, ReturnType<typeof generateClient<Schema>>>> = {};
 
-function getClient(authMode: AuthMode = "apiKey") {
+function getClient(authMode: AuthMode = "identityPool") {
   if (!clients[authMode]) clients[authMode] = generateClient<Schema>({ authMode });
   return clients[authMode]!;
 }
@@ -62,7 +67,77 @@ async function getAiRequestAuth(): Promise<{ authMode: AuthMode; deviceId?: stri
     await getCurrentUser();
     return { authMode: "userPool" };
   } catch {
-    return { authMode: "apiKey", deviceId: getAnonymousDeviceId() };
+    // Logged-out clients use Cognito guest credentials instead of the
+    // expiring AppSync API key.
+    return { authMode: "identityPool", deviceId: getAnonymousDeviceId() };
+  }
+}
+
+function collectErrorText(error: unknown): string {
+  if (!error) return "";
+  if (typeof error === "string") return error;
+  if (error instanceof Error) return error.message;
+  if (typeof error === "object") {
+    const maybeError = error as {
+      message?: string;
+      errorType?: string;
+      errors?: { message?: string; errorType?: string }[];
+    };
+    return [
+      maybeError.message,
+      maybeError.errorType,
+      ...(maybeError.errors ?? []).flatMap((entry) => [entry.message, entry.errorType]),
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
+  return String(error);
+}
+
+export const GUEST_AI_DAILY_LIMIT = 5;
+export const GUEST_AI_LIMIT_MESSAGE =
+  `Unauthenticated users are limited to ${GUEST_AI_DAILY_LIMIT} AI prompts per day. Sign in or create an account to continue.`;
+
+export function isGuestAiLimitError(error: unknown): boolean {
+  const text = collectErrorText(error).toLowerCase();
+  return (
+    text.includes("anonymous daily ai chat limit reached") ||
+    text.includes("limited to 5 ai prompts per day") ||
+    text.includes("5 ai prompts per day")
+  );
+}
+
+function isAuthFailure(error: unknown): boolean {
+  if (isGuestAiLimitError(error)) return false;
+  const text = collectErrorText(error).toLowerCase();
+  return (
+    text.includes("401") ||
+    text.includes("403") ||
+    text.includes("unauthorizedexception") ||
+    text.includes("unauthorized") ||
+    text.includes("not authorized") ||
+    text.includes("no credentials") ||
+    text.includes("federated")
+  );
+}
+
+async function runWithAuthFallback<T>(
+  authMode: AuthMode,
+  run: (mode: AuthMode) => Promise<GraphqlResult<T>>
+): Promise<GraphqlResult<T>> {
+  try {
+    const result = await run(authMode);
+    if (authMode === "identityPool" && result.errors?.length && isAuthFailure(result)) {
+      console.warn("Guest identityPool AppSync auth failed; retrying with apiKey fallback");
+      return await run("apiKey");
+    }
+    return result;
+  } catch (error) {
+    if (authMode === "identityPool" && isAuthFailure(error)) {
+      console.warn("Guest identityPool AppSync auth failed; retrying with apiKey fallback");
+      return await run("apiKey");
+    }
+    throw error;
   }
 }
 
@@ -171,32 +246,50 @@ export async function analyzeImageWithGeminiResult(
   imageBase64: string,
   prompt?: string
 ): Promise<AiTextResult> {
-  const result = await getClient("apiKey").queries.geminiVision({
-    imageBase64,
-    prompt: prompt || "Analyze this coffee setup and provide the most useful next brewing guidance.",
-  });
+  try {
+    const { authMode } = await getAiRequestAuth();
+    const result = await runWithAuthFallback(authMode, (mode) =>
+      getClient(mode).queries.geminiVision({
+        imageBase64,
+        prompt: prompt || "Analyze this coffee setup and provide the most useful next brewing guidance.",
+      })
+    );
 
-  if (!result.data) {
-    throw new Error("No response from Gemini Vision API");
+    if (result.errors?.length) {
+      const visionError = result.errors.map((err: { message?: string }) => err.message).join("; ");
+      if (isGuestAiLimitError(visionError) || isGuestAiLimitError(result)) {
+        throw new Error(GUEST_AI_LIMIT_MESSAGE);
+      }
+      throw new Error(visionError || "No response from Gemini Vision API");
+    }
+
+    if (!result.data) {
+      throw new Error("No response from Gemini Vision API");
+    }
+
+    const parsed = JSON.parse(result.data);
+    console.info("Vision analysis model debug", {
+      requestedProvider: parsed.requestedProvider,
+      providerUsed: parsed.providerUsed,
+      modelUsed: parsed.modelUsed,
+      fallbackUsed: parsed.fallbackUsed,
+      fallbackReason: parsed.fallbackReason,
+      tokensUsed: parsed.tokensUsed,
+      latencyMs: parsed.latencyMs,
+      providerLatencyMs: parsed.providerLatencyMs,
+    });
+    return {
+      text: parsed.analysis as string,
+      modelLabel: getModelDisplayLabel(parsed),
+      modelUsed: parsed.modelUsed,
+      providerUsed: parsed.providerUsed,
+    };
+  } catch (error) {
+    if (isGuestAiLimitError(error)) {
+      throw new Error(GUEST_AI_LIMIT_MESSAGE);
+    }
+    throw error;
   }
-
-  const parsed = JSON.parse(result.data);
-  console.info("Vision analysis model debug", {
-    requestedProvider: parsed.requestedProvider,
-    providerUsed: parsed.providerUsed,
-    modelUsed: parsed.modelUsed,
-    fallbackUsed: parsed.fallbackUsed,
-    fallbackReason: parsed.fallbackReason,
-    tokensUsed: parsed.tokensUsed,
-    latencyMs: parsed.latencyMs,
-    providerLatencyMs: parsed.providerLatencyMs,
-  });
-  return {
-    text: parsed.analysis as string,
-    modelLabel: getModelDisplayLabel(parsed),
-    modelUsed: parsed.modelUsed,
-    providerUsed: parsed.providerUsed,
-  };
 }
 
 export async function analyzeImageWithGemini(
@@ -216,12 +309,14 @@ export async function chatWithGeminiResult(
     const messagesJson = messages.map((msg) => JSON.stringify(msg));
     const { authMode, deviceId } = await getAiRequestAuth();
 
-    const result = await getClient(authMode).queries.gemmaChat({
-      messages: messagesJson,
-      systemPrompt: systemPrompt || BARISTA_SYSTEM_PROMPT,
-      deviceId,
-      maxOutputTokens: options?.maxOutputTokens,
-    });
+    const result = await runWithAuthFallback(authMode, (mode) =>
+      getClient(mode).queries.gemmaChat({
+        messages: messagesJson,
+        systemPrompt: systemPrompt || BARISTA_SYSTEM_PROMPT,
+        deviceId,
+        maxOutputTokens: options?.maxOutputTokens,
+      })
+    );
 
     if (result.errors?.length) {
       throw new Error(result.errors.map((err: { message?: string }) => err.message).join("; "));
@@ -248,10 +343,9 @@ export async function chatWithGeminiResult(
       modelUsed: parsed.modelUsed,
       providerUsed: parsed.providerUsed,
     };
-  } catch (error: any) {
-    const errorMessage = error?.message || error?.errors?.[0]?.message || "";
-    if (errorMessage.includes("Anonymous daily AI chat limit reached")) {
-      throw new Error("You’ve used today’s 3 free AI chats. Create a free account to keep chatting.");
+  } catch (error: unknown) {
+    if (isGuestAiLimitError(error)) {
+      throw new Error(GUEST_AI_LIMIT_MESSAGE);
     }
     throw error;
   }
@@ -339,9 +433,24 @@ export async function extractJournalFieldsFromChat(
     }));
   }
 
-  const result = await getClient("apiKey").queries.extractJournalFields({
-    messages: messagesJson,
-  });
+  const { authMode } = await getAiRequestAuth();
+  let result;
+  try {
+    result = await runWithAuthFallback(authMode, (mode) =>
+      getClient(mode).queries.extractJournalFields({
+        messages: messagesJson,
+      })
+    );
+  } catch (error) {
+    if (isGuestAiLimitError(error)) {
+      throw new Error(GUEST_AI_LIMIT_MESSAGE);
+    }
+    throw error;
+  }
+
+  if (result.errors?.length && isGuestAiLimitError(result)) {
+    throw new Error(GUEST_AI_LIMIT_MESSAGE);
+  }
 
   if (!result.data) {
     return {

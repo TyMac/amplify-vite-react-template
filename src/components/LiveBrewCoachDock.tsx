@@ -4,6 +4,8 @@ import {
   analyzeImageWithGeminiResult,
   buildLiveBrewCoachSystemPrompt,
   buildLiveBrewVisionPrompt,
+  GUEST_AI_LIMIT_MESSAGE,
+  isGuestAiLimitError,
 } from "../services/gemini";
 
 interface LiveBrewCoachDockProps {
@@ -161,7 +163,11 @@ export default function LiveBrewCoachDock({
       }
     } catch (error) {
       console.error("Live coach send failed:", error);
-      setStatus("Could not reach the coach right now.");
+      setStatus(
+        isGuestAiLimitError(error)
+          ? GUEST_AI_LIMIT_MESSAGE
+          : "Could not reach the coach right now."
+      );
     } finally {
       setSending(false);
     }
@@ -257,7 +263,11 @@ export default function LiveBrewCoachDock({
       }
     } catch (error) {
       console.error("Live coach vision failed:", error);
-      setStatus("Could not analyze the image.");
+      setStatus(
+        isGuestAiLimitError(error)
+          ? GUEST_AI_LIMIT_MESSAGE
+          : "Could not analyze the image."
+      );
     } finally {
       setVisionBusy(false);
       if (fileInputRef.current) {
