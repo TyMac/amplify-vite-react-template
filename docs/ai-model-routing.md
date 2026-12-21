@@ -17,7 +17,7 @@ Never consider a backend change complete until the dev build succeeds and has be
 
 Last updated: 2026-12-21
 
-This document explains how Barista routes chat/vision requests across OpenAI-compatible endpoints, Gemma 4 on Vertex AI, and Gemini, how fallback works, and how the UI shows which model produced each assistant response.
+This document explains how Barista routes chat/vision requests across Proton Lumo, OpenAI-compatible endpoints, Gemma 4 on Vertex AI, and Gemini, how fallback works, and how the UI shows which model produced each assistant response.
 
 For the broader secret and environment variable inventory, including Cognito Google/Apple auth setup, see [environment-and-secrets.md](environment-and-secrets.md).
 
@@ -38,7 +38,9 @@ Current AI query entry points:
   - recipe generation
   - anonymous daily quota enforcement
   - RAG retrieval/injection
-  - OpenAI-compatible route first if `CHAT_MODEL_PROVIDER=gemma4`, `openai-compatible`, `ollama`, or `custom-openai`
+  - authenticated callers use Proton Lumo `apertus-15` first when `AUTHENTICATED_CHAT_PROVIDER=lumo`
+  - guest callers skip Lumo and use the OpenAI-compatible route first if `CHAT_MODEL_PROVIDER=gemma4`, `openai-compatible`, `ollama`, or `custom-openai`
+  - authenticated Lumo failures fall back to Vertex Gemma 4, then Gemini Flash Lite
   - Gemini Flash Lite fallback
 - `geminiVision`
   - image analysis
@@ -54,7 +56,12 @@ Configured in `amplify/function/gemini-api/resource.ts` and deployed into the La
 
 | Variable | Purpose |
 | --- | --- |
-| `CHAT_MODEL_PROVIDER` | Set to `gemma4` to call Vertex AI Gemma 4 MaaS first. Set to `openai-compatible`, `ollama`, or `custom-openai` to use the OpenAI-compatible route first for chat. Otherwise uses Gemini directly. |
+| `CHAT_MODEL_PROVIDER` | Guest chat route selector. Set to `gemma4` to call Vertex AI Gemma 4 MaaS first. Set to `openai-compatible`, `ollama`, or `custom-openai` to use the OpenAI-compatible route first for chat. Otherwise uses Gemini directly. Authenticated chat uses Lumo first when `AUTHENTICATED_CHAT_PROVIDER=lumo`. |
+| `AUTHENTICATED_CHAT_PROVIDER` | Set to `lumo` to send signed-in chat to Proton Lumo first. Guest callers ignore this and stay on `CHAT_MODEL_PROVIDER`. |
+| `LUMO_CHAT_URL` | Proton Lumo OpenAI-compatible chat URL, currently `https://lumo-api.proton.me/v1/chat/completions`. |
+| `LUMO_CHAT_MODEL` | Authenticated Lumo chat model, currently `apertus-15` (Apertus 1.5). |
+| `LUMO_CHAT_TIMEOUT_MS` | Max time to wait for Lumo chat before falling back. Currently 24000 ms so `apertus-15` can finish a full explanation while remaining under the AppSync 30s resolver timeout. |
+| `LUMO_API_KEY` | Amplify secret used as the Lumo bearer token. Never commit or log this value. |
 | `VISION_MODEL_PROVIDER` | Set to `gemma4`, `openai-compatible`, `ollama`, or `custom-openai` to use the OpenAI-compatible route first for image analysis. Otherwise uses Gemini directly. |
 | `EXTRACTION_MODEL_PROVIDER` | Provider for `extractJournalFields`; defaults to `gemini` to preserve the existing structured-extraction behavior. |
 | `OPENAI_COMPAT_CHAT_URL` | Optional full `/chat/completions` URL for an external OpenAI-compatible endpoint. Unused for current `gemma4` chat, which forces Vertex AI. |
@@ -71,6 +78,47 @@ Configured in `amplify/function/gemini-api/resource.ts` and deployed into the La
 | `RAG_ENABLED` | Set to `false` to skip Vertex RAG retrieval, useful when routing fully away from GCP. |
 | `RAG_LOCATION` | RAG retrieval location, currently `us-south1`. |
 | `RAG_CORPUS` | Full Vertex RAG corpus resource path. |
+
+## Authenticated Lumo chat route
+
+Signed-in callers are detected with `isAuthenticatedAppSyncRequest()`. When that check is true and `AUTHENTICATED_CHAT_PROVIDER=lumo`, `gemmaChat()` sends the same system prompt, RAG context, and conversation messages to Lumo:
+
+```ts
+POST https://lumo-api.proton.me/v1/chat/completions
+Authorization: Bearer ${LUMO_API_KEY}
+Content-Type: application/json
+
+{
+  model: LUMO_CHAT_MODEL, // apertus-15
+  messages: [...],
+  max_tokens: maxOutputTokens
+}
+```
+
+The Lumo body omits Gemma-only fields `chat_template_kwargs` and `reasoning`. The request uses `AbortController` with `LUMO_CHAT_TIMEOUT_MS`.
+
+If Lumo returns non-empty assistant content, response metadata is:
+
+```json
+{
+  "providerUsed": "lumo",
+  "modelUsed": "apertus-15",
+  "requestedProvider": "lumo",
+  "fallbackUsed": false,
+  "fallbackReason": null
+}
+```
+
+If `LUMO_API_KEY` is missing, Lumo times out, Lumo returns an HTTP or network error, or Lumo returns empty content, the Lambda logs the failure without the API key and falls through to the existing Vertex Gemma 4 then Gemini Flash Lite path. Fallback metadata keeps `requestedProvider: "lumo"` and `fallbackUsed: true`. Example fallback reasons:
+
+- `lumo_missing_key`
+- `lumo_timeout`
+- `lumo_error:503`
+- `lumo_empty_response`
+
+Guest and unauthenticated callers skip Lumo entirely and keep the existing Vertex Gemma 4 then Gemini Flash Lite path.
+
+AppSync still enforces a 30s resolver timeout, and the Lambda timeout is 60s. `LUMO_CHAT_TIMEOUT_MS=24000` is sized for observed `apertus-15` latency of about 19s. If Lumo hangs until that timeout, little AppSync time remains for fallback, so a late timeout can still surface as an AppSync error.
 
 ## OpenAI-compatible chat route
 
@@ -261,11 +309,12 @@ Web implementation:
 The display label intentionally stays simple:
 
 ```ts
-if (combined.includes('gemma')) return 'Gemma';
-if (combined.includes('gemini')) return 'Gemini';
+if (combined.includes("gemini")) return "Gemini";
+if (combined.includes("lumo") || combined.includes("apertus")) return "Apertus 1.5";
+if (modelUsed) return modelUsed;
 ```
 
-Check `gemma` before `gemini` so any provider/model fallback text cannot mislabel Gemma variants.
+Fallback responses identify the model that actually answered. A Lumo failure that falls back to Gemma 4 or Gemini therefore shows the fallback model, not Lumo.
 
 ## Debugging commands
 
@@ -312,17 +361,19 @@ npm run build
 
 3. Wait for Amplify dev build to finish.
 
-4. Send a normal chat message and check CloudWatch logs for:
+4. Send a signed-in chat message and check CloudWatch logs for:
 
-- `requestedProvider: 'gemma4'`
+- `requestedProvider: 'lumo'`
 - `maxOutputTokens: 1536`
-- `providerUsed: 'gemma4'` or fallback metadata
+- `providerUsed: 'lumo'` and `modelUsed: 'apertus-15'`, or Gemma 4 / Gemini fallback metadata with `fallbackUsed: true`
 
-5. Generate a recipe and check logs for:
+5. Send a guest chat message and confirm logs still show `requestedProvider: 'gemma4'` with no Lumo call.
+
+6. Generate a recipe and check logs for:
 
 - `maxOutputTokens: 4096`
 
-6. In the web UI, assistant bubbles should show a tiny `Gemma` or `Gemini` label when model metadata is present.
+7. In the web UI, assistant bubbles should show a tiny `Apertus 1.5`, Gemma model id, or `Gemini` label when model metadata is present.
 
 ## Common pitfalls
 
@@ -331,4 +382,6 @@ npm run build
 - Do not move `VERTEX_LOCATION` away from `us-south1` unless the RAG corpus also moves.
 - Do not call Gemma MaaS through the normal Gemini publisher endpoint; Gemma MaaS uses the OpenAI-compatible endpoint.
 - For external Ollama/Cloudflare/on-prem endpoints, set `OPENAI_COMPAT_CHAT_URL` to the full `/chat/completions` URL and keep API keys out of committed code.
+- Store `LUMO_API_KEY` only as an Amplify branch secret. Do not put the key in source, client env, or logs.
+- If logs show `lumo_timeout`, Lumo was selected for a signed-in caller and the failure was latency, not model selection.
 - If logs show `gemma4_chat_timeout_20000ms`, Gemma was selected and called. The failure was latency, not model selection.
