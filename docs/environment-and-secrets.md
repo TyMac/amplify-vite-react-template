@@ -103,6 +103,7 @@ Current LLM routing uses Proton Lumo for signed-in chat, and Vertex AI Gemma 4 M
 - `LUMO_CHAT_URL=https://lumo-api.proton.me/v1/chat/completions`
 - `LUMO_CHAT_TIMEOUT_MS=24000`
 - `LUMO_API_KEY` is an Amplify branch secret. Set it in Amplify Console for `dev` (and later for other branches) before signed-in chat can use Lumo.
+- Amplify stores `LUMO_API_KEY` in Lambda as the placeholder `<value will be resolved during runtime>` and publishes SSM paths in `AMPLIFY_SSM_ENV_CONFIG`. The Gemini API handler resolves that secret from SSM at runtime and treats the placeholder as a missing key (`lumo_missing_key`).
 - `CHAT_MODEL_PROVIDER=gemma4` remains the guest chat default
 - `VISION_MODEL_PROVIDER=gemma4`
 - `GEMMA4_MAAS_MODEL=google/gemma-4-26b-a4b-it-maas`

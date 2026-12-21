@@ -1,6 +1,7 @@
 import { GoogleAuth } from 'google-auth-library';
 import { DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
 import { getAnonymousQuotaKey, isAuthenticatedAppSyncRequest } from './requestAuth';
+import { isMissingLumoApiKey, resolveLumoApiKey } from './lumoApiKey';
 
 // Declare process global for TypeScript
 declare const process: { env: Record<string, string | undefined> };
@@ -306,10 +307,10 @@ async function enforceAnonymousDailyChatLimit(args: { deviceId?: string }, event
   }
 }
 
-function getLumoChatConfig() {
+async function getLumoChatConfig() {
   const timeoutMs = Number(process.env.LUMO_CHAT_TIMEOUT_MS || DEFAULT_LUMO_CHAT_TIMEOUT_MS);
   return {
-    apiKey: String(process.env.LUMO_API_KEY || '').trim(),
+    apiKey: await resolveLumoApiKey(),
     url: String(process.env.LUMO_CHAT_URL || DEFAULT_LUMO_CHAT_URL).trim() || DEFAULT_LUMO_CHAT_URL,
     model: String(process.env.LUMO_CHAT_MODEL || DEFAULT_LUMO_CHAT_MODEL).trim() || DEFAULT_LUMO_CHAT_MODEL,
     authenticatedProvider: String(process.env.AUTHENTICATED_CHAT_PROVIDER || '').trim(),
@@ -335,6 +336,9 @@ function asLumoFailure(error: unknown): LumoFailure {
 function classifyLumoFailure(error: unknown): string {
   const failure = asLumoFailure(error);
   const message = String(failure.message || failure.name || error || '');
+  if (message.includes('lumo_missing_key')) {
+    return 'lumo_missing_key';
+  }
   if (
     failure.name === 'AbortError' ||
     failure.code === 'ABORT_ERR' ||
@@ -360,7 +364,10 @@ async function callLumoChat(options: {
   messages: Array<{ role: string; content: string }>;
   maxTokens: number;
 }): Promise<{ response: string; tokensUsed: number; modelUsed: string; providerUsed: string }> {
-  const config = getLumoChatConfig();
+  const config = await getLumoChatConfig();
+  if (isMissingLumoApiKey(config.apiKey)) {
+    throw new Error('lumo_missing_key');
+  }
   const payload = {
     model: config.model,
     messages: options.messages,
@@ -745,7 +752,7 @@ Use the above data in your response. Now follow the general instructions below.
     return null;
   };
 
-  const lumoConfig = getLumoChatConfig();
+  const lumoConfig = await getLumoChatConfig();
   const shouldTryAuthenticatedLumo =
     isAuthenticatedAppSyncRequest(event) && lumoConfig.authenticatedProvider === 'lumo';
 
@@ -758,7 +765,7 @@ Use the above data in your response. Now follow the general instructions below.
       })),
     ];
 
-    if (!lumoConfig.apiKey) {
+    if (isMissingLumoApiKey(lumoConfig.apiKey)) {
       lumoFallbackReason = 'lumo_missing_key';
       console.error('Authenticated Lumo chat skipped because LUMO_API_KEY is missing; falling back to Vertex Gemma 4', {
         requestedProvider: 'lumo',

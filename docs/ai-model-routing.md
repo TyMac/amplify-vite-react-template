@@ -61,7 +61,7 @@ Configured in `amplify/function/gemini-api/resource.ts` and deployed into the La
 | `LUMO_CHAT_URL` | Proton Lumo OpenAI-compatible chat URL, currently `https://lumo-api.proton.me/v1/chat/completions`. |
 | `LUMO_CHAT_MODEL` | Authenticated Lumo chat model, currently `apertus-15` (Apertus 1.5). |
 | `LUMO_CHAT_TIMEOUT_MS` | Max time to wait for Lumo chat before falling back. Currently 24000 ms so `apertus-15` can finish a full explanation while remaining under the AppSync 30s resolver timeout. |
-| `LUMO_API_KEY` | Amplify secret used as the Lumo bearer token. Never commit or log this value. |
+| `LUMO_API_KEY` | Amplify secret used as the Lumo bearer token. The handler resolves the Amplify SSM value at runtime and never sends the placeholder `<value will be resolved during runtime>`. Never commit or log this value. |
 | `VISION_MODEL_PROVIDER` | Set to `gemma4`, `openai-compatible`, `ollama`, or `custom-openai` to use the OpenAI-compatible route first for image analysis. Otherwise uses Gemini directly. |
 | `EXTRACTION_MODEL_PROVIDER` | Provider for `extractJournalFields`; defaults to `gemini` to preserve the existing structured-extraction behavior. |
 | `OPENAI_COMPAT_CHAT_URL` | Optional full `/chat/completions` URL for an external OpenAI-compatible endpoint. Unused for current `gemma4` chat, which forces Vertex AI. |
@@ -109,7 +109,7 @@ If Lumo returns non-empty assistant content, response metadata is:
 }
 ```
 
-If `LUMO_API_KEY` is missing, Lumo times out, Lumo returns an HTTP or network error, or Lumo returns empty content, the Lambda logs the failure without the API key and falls through to the existing Vertex Gemma 4 then Gemini Flash Lite path. Fallback metadata keeps `requestedProvider: "lumo"` and `fallbackUsed: true`. Example fallback reasons:
+If `LUMO_API_KEY` is missing, still set to the Amplify runtime placeholder `<value will be resolved during runtime>`, Lumo times out, Lumo returns an HTTP or network error, or Lumo returns empty content, the Lambda logs the failure without the API key and falls through to the existing Vertex Gemma 4 then Gemini Flash Lite path. Fallback metadata keeps `requestedProvider: "lumo"` and `fallbackUsed: true`. Example fallback reasons:
 
 - `lumo_missing_key`
 - `lumo_timeout`
@@ -383,5 +383,6 @@ npm run build
 - Do not call Gemma MaaS through the normal Gemini publisher endpoint; Gemma MaaS uses the OpenAI-compatible endpoint.
 - For external Ollama/Cloudflare/on-prem endpoints, set `OPENAI_COMPAT_CHAT_URL` to the full `/chat/completions` URL and keep API keys out of committed code.
 - Store `LUMO_API_KEY` only as an Amplify branch secret. Do not put the key in source, client env, or logs.
+- The Gemini API handler must resolve `LUMO_API_KEY` from Amplify SSM when Lambda still has the placeholder `<value will be resolved during runtime>`. That placeholder is treated as `lumo_missing_key` and is never sent as a Bearer token.
 - If logs show `lumo_timeout`, Lumo was selected for a signed-in caller and the failure was latency, not model selection.
 - If logs show `gemma4_chat_timeout_20000ms`, Gemma was selected and called. The failure was latency, not model selection.
