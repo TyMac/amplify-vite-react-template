@@ -31,7 +31,7 @@ const OPENAI_COMPAT_PROVIDER_LABEL = process.env.OPENAI_COMPAT_PROVIDER_LABEL ||
 const RAG_ENABLED = process.env.RAG_ENABLED !== 'false';
 const RAG_SIMILARITY_TOP_K = Math.max(1, Math.min(Number(process.env.RAG_SIMILARITY_TOP_K || 4), 10));
 const RAG_CONTEXT_MAX_CHARS = Math.max(1000, Number(process.env.RAG_CONTEXT_MAX_CHARS || 8000));
-const GEMMA4_CHAT_TIMEOUT_MS = Number(process.env.GEMMA4_CHAT_TIMEOUT_MS || 8000);
+const GEMMA4_CHAT_TIMEOUT_MS = Number(process.env.GEMMA4_CHAT_TIMEOUT_MS || 20000);
 const GEMMA4_VISION_TIMEOUT_MS = Number(process.env.GEMMA4_VISION_TIMEOUT_MS || 20000);
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite';
 const GEMINI_CHAT_FALLBACK_MODELS = (process.env.GEMINI_CHAT_FALLBACK_MODELS || GEMINI_FALLBACK_MODEL)
@@ -154,13 +154,15 @@ function redactLargeOrSensitiveLogValue(value: any): any {
 /**
  * Call an OpenAI-compatible chat completions endpoint.
  *
- * By default this preserves the existing Gemma 4 MaaS route through Vertex AI.
+ * By default this uses the Gemma 4 MaaS route through Vertex AI.
  * Set OPENAI_COMPAT_CHAT_URL to a full /chat/completions URL to route the same
- * payload shape to an external OpenAI-compatible endpoint such as Ollama,
- * Cloudflare, or an on-prem gateway. OPENAI_COMPAT_API_KEY is optional.
+ * payload shape to an external OpenAI-compatible endpoint. OPENAI_COMPAT_API_KEY
+ * is optional for that custom URL path. Pass forceVertex to keep Gemma 4 on
+ * Vertex AI even if a custom chat URL is present.
  */
 async function callOpenAICompatible(payload: any, options?: { forceVertex?: boolean; timeoutMs?: number; timeoutLabel?: string }): Promise<any> {
   const customUrl = options?.forceVertex ? '' : openAICompatibleUrl();
+  const timeoutMs = Number(options?.timeoutMs || 0);
   if (!customUrl) {
     const client = await getGCPClient();
     const url = `https://aiplatform.googleapis.com/v1/projects/${GCP_PROJECT_ID}/locations/${VERTEX_OPENAI_LOCATION}/endpoints/openapi/chat/completions`;
@@ -169,6 +171,7 @@ async function callOpenAICompatible(payload: any, options?: { forceVertex?: bool
       url,
       method: 'POST',
       data: payload,
+      ...(timeoutMs > 0 ? { timeout: timeoutMs } : {}),
     } as any);
 
     return response.data;
@@ -184,7 +187,6 @@ async function callOpenAICompatible(payload: any, options?: { forceVertex?: bool
     headers.authorization = `Bearer ${OPENAI_COMPAT_API_KEY}`;
   }
 
-  const timeoutMs = Number(options?.timeoutMs || 0);
   const controller = timeoutMs > 0 ? new AbortController() : undefined;
   const timeout = controller
     ? setTimeout(() => controller.abort(new Error(`${options?.timeoutLabel || 'openai_compatible'}_timeout_${timeoutMs}ms`)), timeoutMs)
@@ -446,6 +448,8 @@ async function gemmaChat(args: { messages: string[]; systemPrompt?: string; devi
 
   const { messages: messagesJson, systemPrompt } = args;
   const requestedProvider = CHAT_MODEL_PROVIDER;
+  const forceVertexChat = requestedProvider === 'gemma4';
+  const chatModel = forceVertexChat ? GEMMA4_MAAS_MODEL : OPENAI_COMPAT_CHAT_MODEL;
   const startedAt = Date.now();
   const maxOutputTokens = Math.min(Math.max(Number(args.maxOutputTokens || 1536), 256), 4096);
 
@@ -532,7 +536,7 @@ Use the above data in your response. Now follow the general instructions below.
     throw new Error(`Gemini fallback chat failed in all configured models/locations: ${errors.join('; ')}`);
   };
 
-  const callOpenAICompatibleChat = async (model = OPENAI_COMPAT_CHAT_MODEL) => {
+  const callOpenAICompatibleChat = async (model = chatModel) => {
     console.log(`Using OpenAI-compatible chat model: ${model}`);
     const result = await callOpenAICompatible({
       model,
@@ -550,12 +554,13 @@ Use the above data in your response. Now follow the general instructions below.
       chat_template_kwargs: {
         enable_thinking: false,
       },
-      // Ollama's OpenAI-compatible API for Gemma 4 honors this and returns
-      // final answer content instead of spending the whole budget in reasoning.
+      // Ask Gemma 4 to return final answer content instead of spending the
+      // whole budget in reasoning.
       reasoning: {
         effort: 'none',
       },
     }, {
+      forceVertex: forceVertexChat,
       timeoutMs: GEMMA4_CHAT_TIMEOUT_MS,
       timeoutLabel: `${requestedProvider}_chat`,
     });
@@ -563,13 +568,18 @@ Use the above data in your response. Now follow the general instructions below.
       response: extractOpenAIText(result) || 'No response generated',
       tokensUsed: result.usage?.total_tokens || 0,
       modelUsed: model,
-      providerUsed: resolveOpenAICompatibleProviderLabel(requestedProvider),
+      providerUsed: forceVertexChat ? 'gemma4' : resolveOpenAICompatibleProviderLabel(requestedProvider),
     };
   };
 
   const callOpenAICompatibleFallbackModels = async (fallbackReason: string) => {
+    // Gemma 4 chat goes straight to Vertex AI. Skip leftover Ollama model
+    // fallbacks and use Gemini Flash Lite if the primary Vertex call fails.
+    if (forceVertexChat || !openAICompatibleUrl()) {
+      return null;
+    }
     for (const fallbackModel of OPENAI_COMPAT_CHAT_FALLBACK_MODELS) {
-      if (fallbackModel === OPENAI_COMPAT_CHAT_MODEL) continue;
+      if (fallbackModel === chatModel) continue;
       try {
         const fallbackStart = Date.now();
         const fallbackResult = await withTimeout(
@@ -608,8 +618,10 @@ Use the above data in your response. Now follow the general instructions below.
 
   console.info('Chat model selection started', {
     requestedProvider,
-    openAiModel: OPENAI_COMPAT_CHAT_MODEL,
-    openAiEndpoint: openAICompatibleUrl() || `vertex:${VERTEX_OPENAI_LOCATION}`,
+    openAiModel: chatModel,
+    openAiEndpoint: forceVertexChat
+      ? `vertex:${VERTEX_OPENAI_LOCATION}`
+      : (openAICompatibleUrl() || `vertex:${VERTEX_OPENAI_LOCATION}`),
     messageCount: messages.length,
     latestUserMessageLength: latestUserMessage.length,
     ragContextLength: ragContext.length,
@@ -649,7 +661,7 @@ Use the above data in your response. Now follow the general instructions below.
 
       console.warn('OpenAI-compatible chat returned empty response; falling back to Gemini', {
         requestedProvider,
-        openAiModel: OPENAI_COMPAT_CHAT_MODEL,
+        openAiModel: chatModel,
         gemmaLatencyMs,
       });
       const emptyFallbackReason = `${requestedProvider}_empty_response`;
@@ -693,7 +705,7 @@ Use the above data in your response. Now follow the general instructions below.
       const fallbackReason = `${requestedProvider}_error:${error?.response?.status || error?.code || error?.message || 'unknown'}`;
       console.error('OpenAI-compatible chat failed; falling back to Gemini', {
         requestedProvider,
-        openAiModel: OPENAI_COMPAT_CHAT_MODEL,
+        openAiModel: chatModel,
         fallbackReason,
         errorMessage: error?.message,
         errorStatus: error?.response?.status,
