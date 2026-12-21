@@ -286,7 +286,7 @@ export default function ChatPage() {
       }
     }
 
-    // No session ID (bare /chat) — try to resume last known session
+    // No session ID (bare /chat) - try to resume last known session
     const lastId = localStorage.getItem(LAST_SESSION_KEY);
     if (lastId) {
       const s = await chatStorage.getSession(lastId);
@@ -299,7 +299,7 @@ export default function ChatPage() {
       }
     }
 
-    // No localStorage hit — fall back to most recently updated session in DynamoDB
+    // No localStorage hit - fall back to most recently updated session in DynamoDB
     const sessions = await chatStorage.getSessions();
     if (sessions.length > 0) {
       const latest = sessions[0];
@@ -311,7 +311,7 @@ export default function ChatPage() {
       return;
     }
 
-    // No sessions exist yet — create the first one
+    // No sessions exist yet - create the first one
     const newSession = await chatStorage.createSession();
     if (newSession) {
       rememberSession(newSession.id);
@@ -804,7 +804,7 @@ export default function ChatPage() {
             </button>
           </div>
           <p className="text-center text-xs text-base-content/30 mt-2">
-            Shift+Enter for new line · Powered by Gemma 4
+            Shift+Enter for new line · Powered by Lumo Apertus 1.5
           </p>
         </div>
       </div>

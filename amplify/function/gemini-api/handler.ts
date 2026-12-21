@@ -53,6 +53,9 @@ const GEMINI_VISION_FALLBACK_LOCATIONS = (process.env.GEMINI_VISION_FALLBACK_LOC
   .filter((location, index, locations) => location && locations.indexOf(location) === index);
 const AI_USAGE_LIMIT_TABLE_NAME = process.env.AI_USAGE_LIMIT_TABLE_NAME;
 const ANONYMOUS_DAILY_CHAT_LIMIT = Number(process.env.ANONYMOUS_DAILY_CHAT_LIMIT || 5);
+const DEFAULT_LUMO_CHAT_URL = 'https://lumo-api.proton.me/v1/chat/completions';
+const DEFAULT_LUMO_CHAT_MODEL = 'apertus-15';
+const DEFAULT_LUMO_CHAT_TIMEOUT_MS = 24000;
 
 const dynamoDb = new DynamoDBClient({});
 
@@ -303,6 +306,120 @@ async function enforceAnonymousDailyChatLimit(args: { deviceId?: string }, event
   }
 }
 
+function getLumoChatConfig() {
+  const timeoutMs = Number(process.env.LUMO_CHAT_TIMEOUT_MS || DEFAULT_LUMO_CHAT_TIMEOUT_MS);
+  return {
+    apiKey: String(process.env.LUMO_API_KEY || '').trim(),
+    url: String(process.env.LUMO_CHAT_URL || DEFAULT_LUMO_CHAT_URL).trim() || DEFAULT_LUMO_CHAT_URL,
+    model: String(process.env.LUMO_CHAT_MODEL || DEFAULT_LUMO_CHAT_MODEL).trim() || DEFAULT_LUMO_CHAT_MODEL,
+    authenticatedProvider: String(process.env.AUTHENTICATED_CHAT_PROVIDER || '').trim(),
+    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_LUMO_CHAT_TIMEOUT_MS,
+  };
+}
+
+type LumoFailure = {
+  name?: string;
+  code?: string;
+  message?: string;
+  status?: number;
+  response?: { status?: number; data?: unknown };
+};
+
+function asLumoFailure(error: unknown): LumoFailure {
+  if (!error || typeof error !== 'object') {
+    return { message: String(error || '') };
+  }
+  return error as LumoFailure;
+}
+
+function classifyLumoFailure(error: unknown): string {
+  const failure = asLumoFailure(error);
+  const message = String(failure.message || failure.name || error || '');
+  if (
+    failure.name === 'AbortError' ||
+    failure.code === 'ABORT_ERR' ||
+    message.includes('lumo_timeout') ||
+    message.toLowerCase().includes('aborted')
+  ) {
+    return 'lumo_timeout';
+  }
+
+  const status = failure.response?.status || failure.status;
+  if (status) {
+    return `lumo_error:${status}`;
+  }
+
+  return `lumo_error:${failure.code || failure.message || 'unknown'}`;
+}
+
+/**
+ * Call Proton Lumo's OpenAI-compatible chat completions endpoint.
+ * The request body stays limited to model, messages, and max_tokens.
+ */
+async function callLumoChat(options: {
+  messages: Array<{ role: string; content: string }>;
+  maxTokens: number;
+}): Promise<{ response: string; tokensUsed: number; modelUsed: string; providerUsed: string }> {
+  const config = getLumoChatConfig();
+  const payload = {
+    model: config.model,
+    messages: options.messages,
+    max_tokens: options.maxTokens,
+  };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error('lumo_timeout')), config.timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(config.url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+  } catch (error: unknown) {
+    if (controller.signal.aborted) {
+      throw controller.signal.reason || new Error('lumo_timeout');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const responseText = await response.text();
+  let data: unknown = null;
+  if (responseText) {
+    try {
+      data = JSON.parse(responseText);
+    } catch {
+      data = { raw: responseText };
+    }
+  }
+
+  if (!response.ok) {
+    const error = new Error(`Lumo chat returned HTTP ${response.status}`) as Error & {
+      response: { status: number; data: unknown };
+    };
+    error.response = { status: response.status, data };
+    throw error;
+  }
+
+  const usage = data && typeof data === 'object' && 'usage' in data
+    ? (data as { usage?: { total_tokens?: number } }).usage
+    : undefined;
+
+  return {
+    response: extractOpenAIText(data),
+    tokensUsed: usage?.total_tokens || 0,
+    modelUsed: config.model,
+    providerUsed: 'lumo',
+  };
+}
+
 function extractOpenAIText(result: any): string {
   const content = result?.choices?.[0]?.message?.content ?? result?.choices?.[0]?.text;
 
@@ -450,6 +567,18 @@ async function gemmaChat(args: { messages: string[]; systemPrompt?: string; devi
   const requestedProvider = CHAT_MODEL_PROVIDER;
   const forceVertexChat = requestedProvider === 'gemma4';
   const chatModel = forceVertexChat ? GEMMA4_MAAS_MODEL : OPENAI_COMPAT_CHAT_MODEL;
+  let lumoFallbackReason: string | null = null;
+  const finalizeChatResponse = <T extends Record<string, unknown>>(response: T) => {
+    if (!lumoFallbackReason) {
+      return response;
+    }
+    return {
+      ...response,
+      requestedProvider: 'lumo',
+      fallbackUsed: true,
+      fallbackReason: lumoFallbackReason,
+    };
+  };
   const startedAt = Date.now();
   const maxOutputTokens = Math.min(Math.max(Number(args.maxOutputTokens || 1536), 256), 4096);
 
@@ -466,7 +595,7 @@ async function gemmaChat(args: { messages: string[]; systemPrompt?: string; devi
   // Placing corrections before the general instructions gives them higher priority
   let enrichedPrompt = '';
   if (ragContext) {
-    enrichedPrompt += `MANDATORY REFERENCE DATA — YOU MUST USE THIS:
+    enrichedPrompt += `MANDATORY REFERENCE DATA - YOU MUST USE THIS:
 The following equipment profiles are VERIFIED FACTS from our curated database.
 When this data specifies flow rates, grind adjustments, temperatures, or warnings,
 you MUST use these values. Do NOT contradict this data with your general knowledge.
@@ -616,8 +745,88 @@ Use the above data in your response. Now follow the general instructions below.
     return null;
   };
 
+  const lumoConfig = getLumoChatConfig();
+  const shouldTryAuthenticatedLumo =
+    isAuthenticatedAppSyncRequest(event) && lumoConfig.authenticatedProvider === 'lumo';
+
+  if (shouldTryAuthenticatedLumo) {
+    const lumoMessages = [
+      ...(enrichedPrompt ? [{ role: 'system', content: enrichedPrompt }] : []),
+      ...messages.map((msg) => ({
+        role: msg.role === 'assistant' ? 'assistant' : 'user',
+        content: msg.content,
+      })),
+    ];
+
+    if (!lumoConfig.apiKey) {
+      lumoFallbackReason = 'lumo_missing_key';
+      console.error('Authenticated Lumo chat skipped because LUMO_API_KEY is missing; falling back to Vertex Gemma 4', {
+        requestedProvider: 'lumo',
+        fallbackReason: lumoFallbackReason,
+        lumoModel: lumoConfig.model,
+      });
+    } else {
+      try {
+        console.info('Chat model selection started', {
+          requestedProvider: 'lumo',
+          lumoModel: lumoConfig.model,
+          lumoEndpoint: lumoConfig.url,
+          messageCount: messages.length,
+          latestUserMessageLength: latestUserMessage.length,
+          ragContextLength: ragContext.length,
+          maxOutputTokens,
+        });
+        const lumoStart = Date.now();
+        const lumoResult = await callLumoChat({
+          messages: lumoMessages,
+          maxTokens: maxOutputTokens,
+        });
+        const lumoLatencyMs = Date.now() - lumoStart;
+
+        if (lumoResult.response && lumoResult.response !== 'No response generated') {
+          const response = {
+            ...lumoResult,
+            requestedProvider: 'lumo',
+            fallbackUsed: false,
+            fallbackReason: null,
+            latencyMs: Date.now() - startedAt,
+            providerLatencyMs: lumoLatencyMs,
+          };
+          console.info('Chat model selected', {
+            requestedProvider: response.requestedProvider,
+            providerUsed: response.providerUsed,
+            modelUsed: response.modelUsed,
+            fallbackUsed: response.fallbackUsed,
+            tokensUsed: response.tokensUsed,
+            latencyMs: response.latencyMs,
+            providerLatencyMs: response.providerLatencyMs,
+          });
+          return JSON.stringify(response);
+        }
+
+        lumoFallbackReason = 'lumo_empty_response';
+        console.warn('Lumo chat returned empty response; falling back to Vertex Gemma 4', {
+          requestedProvider: 'lumo',
+          lumoModel: lumoConfig.model,
+          fallbackReason: lumoFallbackReason,
+          lumoLatencyMs,
+        });
+      } catch (error: unknown) {
+        lumoFallbackReason = classifyLumoFailure(error);
+        const failure = asLumoFailure(error);
+        console.error('Lumo chat failed; falling back to Vertex Gemma 4', {
+          requestedProvider: 'lumo',
+          lumoModel: lumoConfig.model,
+          fallbackReason: lumoFallbackReason,
+          errorMessage: failure.message,
+          errorStatus: failure.response?.status,
+        });
+      }
+    }
+  }
+
   console.info('Chat model selection started', {
-    requestedProvider,
+    requestedProvider: lumoFallbackReason ? 'lumo' : requestedProvider,
     openAiModel: chatModel,
     openAiEndpoint: forceVertexChat
       ? `vertex:${VERTEX_OPENAI_LOCATION}`
@@ -626,6 +835,7 @@ Use the above data in your response. Now follow the general instructions below.
     latestUserMessageLength: latestUserMessage.length,
     ragContextLength: ragContext.length,
     maxOutputTokens,
+    lumoFallbackReason,
   });
 
   if (isOpenAICompatibleProvider(requestedProvider)) {
@@ -639,19 +849,20 @@ Use the above data in your response. Now follow the general instructions below.
       const gemmaLatencyMs = Date.now() - gemmaStart;
 
       if (gemmaResult.response && gemmaResult.response !== 'No response generated') {
-        const response = {
+        const response = finalizeChatResponse({
           ...gemmaResult,
           requestedProvider,
           fallbackUsed: false,
           fallbackReason: null,
           latencyMs: Date.now() - startedAt,
           providerLatencyMs: gemmaLatencyMs,
-        };
+        });
         console.info('Chat model selected', {
-          requestedProvider,
+          requestedProvider: response.requestedProvider,
           providerUsed: response.providerUsed,
           modelUsed: response.modelUsed,
           fallbackUsed: response.fallbackUsed,
+          fallbackReason: response.fallbackReason,
           tokensUsed: response.tokensUsed,
           latencyMs: response.latencyMs,
           providerLatencyMs: response.providerLatencyMs,
@@ -667,31 +878,32 @@ Use the above data in your response. Now follow the general instructions below.
       const emptyFallbackReason = `${requestedProvider}_empty_response`;
       const openAiFallbackResponse = await callOpenAICompatibleFallbackModels(emptyFallbackReason);
       if (openAiFallbackResponse) {
+        const response = finalizeChatResponse(openAiFallbackResponse);
         console.info('Chat model selected', {
-          requestedProvider,
-          providerUsed: openAiFallbackResponse.providerUsed,
-          modelUsed: openAiFallbackResponse.modelUsed,
-          fallbackUsed: openAiFallbackResponse.fallbackUsed,
-          fallbackReason: openAiFallbackResponse.fallbackReason,
-          tokensUsed: openAiFallbackResponse.tokensUsed,
-          latencyMs: openAiFallbackResponse.latencyMs,
-          providerLatencyMs: openAiFallbackResponse.providerLatencyMs,
+          requestedProvider: response.requestedProvider,
+          providerUsed: response.providerUsed,
+          modelUsed: response.modelUsed,
+          fallbackUsed: response.fallbackUsed,
+          fallbackReason: response.fallbackReason,
+          tokensUsed: response.tokensUsed,
+          latencyMs: response.latencyMs,
+          providerLatencyMs: response.providerLatencyMs,
         });
-        return JSON.stringify(openAiFallbackResponse);
+        return JSON.stringify(response);
       }
 
       const geminiStart = Date.now();
       const geminiResult = await callGeminiChat();
-      const response = {
+      const response = finalizeChatResponse({
         ...geminiResult,
         requestedProvider,
         fallbackUsed: true,
         fallbackReason: emptyFallbackReason,
         latencyMs: Date.now() - startedAt,
         providerLatencyMs: Date.now() - geminiStart,
-      };
+      });
       console.info('Chat model selected', {
-        requestedProvider,
+        requestedProvider: response.requestedProvider,
         providerUsed: response.providerUsed,
         modelUsed: response.modelUsed,
         fallbackUsed: response.fallbackUsed,
@@ -713,31 +925,32 @@ Use the above data in your response. Now follow the general instructions below.
       });
       const openAiFallbackResponse = await callOpenAICompatibleFallbackModels(fallbackReason);
       if (openAiFallbackResponse) {
+        const response = finalizeChatResponse(openAiFallbackResponse);
         console.info('Chat model selected', {
-          requestedProvider,
-          providerUsed: openAiFallbackResponse.providerUsed,
-          modelUsed: openAiFallbackResponse.modelUsed,
-          fallbackUsed: openAiFallbackResponse.fallbackUsed,
-          fallbackReason: openAiFallbackResponse.fallbackReason,
-          tokensUsed: openAiFallbackResponse.tokensUsed,
-          latencyMs: openAiFallbackResponse.latencyMs,
-          providerLatencyMs: openAiFallbackResponse.providerLatencyMs,
+          requestedProvider: response.requestedProvider,
+          providerUsed: response.providerUsed,
+          modelUsed: response.modelUsed,
+          fallbackUsed: response.fallbackUsed,
+          fallbackReason: response.fallbackReason,
+          tokensUsed: response.tokensUsed,
+          latencyMs: response.latencyMs,
+          providerLatencyMs: response.providerLatencyMs,
         });
-        return JSON.stringify(openAiFallbackResponse);
+        return JSON.stringify(response);
       }
 
       const geminiStart = Date.now();
       const geminiResult = await callGeminiChat();
-      const response = {
+      const response = finalizeChatResponse({
         ...geminiResult,
         requestedProvider,
         fallbackUsed: true,
         fallbackReason,
         latencyMs: Date.now() - startedAt,
         providerLatencyMs: Date.now() - geminiStart,
-      };
+      });
       console.info('Chat model selected', {
-        requestedProvider,
+        requestedProvider: response.requestedProvider,
         providerUsed: response.providerUsed,
         modelUsed: response.modelUsed,
         fallbackUsed: response.fallbackUsed,
@@ -752,19 +965,20 @@ Use the above data in your response. Now follow the general instructions below.
 
   const geminiStart = Date.now();
   const geminiResult = await callGeminiChat();
-  const response = {
+  const response = finalizeChatResponse({
     ...geminiResult,
     requestedProvider,
     fallbackUsed: false,
     fallbackReason: null,
     latencyMs: Date.now() - startedAt,
     providerLatencyMs: Date.now() - geminiStart,
-  };
+  });
   console.info('Chat model selected', {
-    requestedProvider,
+    requestedProvider: response.requestedProvider,
     providerUsed: response.providerUsed,
     modelUsed: response.modelUsed,
     fallbackUsed: response.fallbackUsed,
+    fallbackReason: response.fallbackReason,
     tokensUsed: response.tokensUsed,
     latencyMs: response.latencyMs,
     providerLatencyMs: response.providerLatencyMs,
@@ -896,7 +1110,7 @@ function buildVisionRagQuery(prompt: string, initialAnalysis: string): string {
 }
 
 function buildRagEnhancedVisionPrompt(prompt: string, initialAnalysis: string, ragContext: string): string {
-  return `${prompt}\n\nCOFFEE LABEL RAG MATCHING DATA — USE CAREFULLY:\nThe following retrieved coffee-label documents are candidate matches from Barista's curated RAG corpus. Use them to identify known coffees and normalize fields only when the visible label/OCR plausibly matches the document. Visible label text always wins over RAG. Do not copy RAG facts into the final answer if the image does not support the same coffee identity. If a match is strong, explicitly state the matched coffee name, source document/name if visible in the context, and confidence. If the match is weak or ambiguous, say so and keep uncertain fields separate.\n\n${ragContext}\n\nINITIAL VISIBLE IMAGE ANALYSIS/OCR:\n${initialAnalysis}\n\nNow produce the final scan analysis using both the image and the retrieved context. Preserve visible label spellings, normalize Gesha/Geisha only as instructed, avoid unsupported guesses, and still append the canonical tag JSON block exactly as requested above.`;
+  return `${prompt}\n\nCOFFEE LABEL RAG MATCHING DATA - USE CAREFULLY:\nThe following retrieved coffee-label documents are candidate matches from Barista's curated RAG corpus. Use them to identify known coffees and normalize fields only when the visible label/OCR plausibly matches the document. Visible label text always wins over RAG. Do not copy RAG facts into the final answer if the image does not support the same coffee identity. If a match is strong, explicitly state the matched coffee name, source document/name if visible in the context, and confidence. If the match is weak or ambiguous, say so and keep uncertain fields separate.\n\n${ragContext}\n\nINITIAL VISIBLE IMAGE ANALYSIS/OCR:\n${initialAnalysis}\n\nNow produce the final scan analysis using both the image and the retrieved context. Preserve visible label spellings, normalize Gesha/Geisha only as instructed, avoid unsupported guesses, and still append the canonical tag JSON block exactly as requested above.`;
 }
 
 async function maybeEnhanceVisionWithRag(

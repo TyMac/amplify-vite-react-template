@@ -1,4 +1,4 @@
-import { defineFunction } from "@aws-amplify/backend";
+import { defineFunction, secret } from "@aws-amplify/backend";
 
 export const geminiApi = defineFunction({
   name: "gemini-api",
@@ -20,6 +20,13 @@ export const geminiApi = defineFunction({
     VISION_MODEL_PROVIDER: "gemma4",
     EXTRACTION_MODEL_PROVIDER: "gemini",
     GEMMA4_MAAS_MODEL: "google/gemma-4-26b-a4b-it-maas",
+    LUMO_API_KEY: secret("LUMO_API_KEY"),
+    LUMO_CHAT_URL: "https://lumo-api.proton.me/v1/chat/completions",
+    LUMO_CHAT_MODEL: "apertus-15",
+    AUTHENTICATED_CHAT_PROVIDER: "lumo",
+    // AppSync resolver timeout is 30s. 24000ms covers apertus-15 latency (~19s)
+    // while leaving a short window for Vertex Gemma 4 / Gemini fallback.
+    LUMO_CHAT_TIMEOUT_MS: "24000",
     RAG_ENABLED: "true",
     RAG_SIMILARITY_TOP_K: "4",
     RAG_CONTEXT_MAX_CHARS: "8000",

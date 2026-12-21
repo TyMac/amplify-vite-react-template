@@ -1,5 +1,5 @@
 /**
- * Gemini AI Service — Web App
+ * Gemini AI Service - Web App
  * Calls gemmaChat via AppSync (same Lambda as mobile)
  */
 
@@ -32,6 +32,7 @@ export function getModelDisplayLabel(metadata: { modelUsed?: unknown; providerUs
 
   // Fallback responses should identify the actual fallback family, not the originally requested provider.
   if (combined.includes("gemini")) return "Gemini";
+  if (combined.includes("lumo") || combined.includes("apertus")) return "Apertus 1.5";
 
   // Assistant bubble attribution is intended to show the concrete model that answered.
   // For OpenAI-compatible routes this is more useful than the provider label
@@ -177,14 +178,14 @@ Variety naming note:
 - Gesha is the more linguistically accurate spelling from Ethiopia's Gesha Mountain region; Geisha is the historical Central American/Panamanian spelling that stuck in specialty coffee.
 - Preserve the spelling shown on the user's bag or chosen tag when possible, but treat both as equivalent for brew advice, journal extraction, and recommendations.
 
-Out of scope — politely decline any requests about:
+Out of scope - politely decline any requests about:
 - Programming, software, or technology (outside of coffee equipment)
 - Legal, financial, or tax advice
 - Medical, health, or dietary advice (beyond how coffee tastes)
 - Politics, news, or current events
 - Any topic unrelated to coffee and brewing
 
-If asked about something outside your scope, respond with something like: "I'm a coffee assistant — that's a bit outside my grind. Is there anything I can help you with on the coffee side?"
+If asked about something outside your scope, respond with something like: "I'm a coffee assistant - that's a bit outside my grind. Is there anything I can help you with on the coffee side?"
 
 Remember: The goal is delicious coffee. If something isn't working, adjust and iterate.`;
 
@@ -389,7 +390,7 @@ export interface ExtractedJournalFields {
   confidence: "high" | "medium" | "low";
 }
 
-// Tag category taxonomy — maps each tag to its semantic role for AI context
+// Tag category taxonomy - maps each tag to its semantic role for AI context
 const TAG_CATEGORIES: Record<string, string> = {
   // Roasters
   "Onyx": "roaster", "Black & White": "roaster", "Intelligentsia": "roaster",
@@ -429,7 +430,7 @@ export async function extractJournalFieldsFromChat(
     });
     messagesJson.push(JSON.stringify({
       role: "system",
-      content: `[Chat tags with semantic hints — use these to inform field extraction:\n${categorized.map(t => `• ${t}`).join("\n")}\nIf a tag is labeled "roaster", use it for the roaster field. If "origin country", use for origin. If "process", map to processing. If "roast level", map to roastLevel. If "varietal", use for variety.]`,
+      content: `[Chat tags with semantic hints - use these to inform field extraction:\n${categorized.map(t => `• ${t}`).join("\n")}\nIf a tag is labeled "roaster", use it for the roaster field. If "origin country", use for origin. If "process", map to processing. If "roast level", map to roastLevel. If "varietal", use for variety.]`,
     }));
   }
 

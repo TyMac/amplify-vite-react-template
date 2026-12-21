@@ -56,7 +56,12 @@ Defined in `amplify/function/gemini-api/resource.ts`; details and routing behavi
 | `SERVICE_ACCOUNT_EMAIL` | GCP service account impersonated by Lambda |
 | `VERTEX_LOCATION` | Gemini/RAG location, currently `us-south1` |
 | `VERTEX_OPENAI_LOCATION` | Vertex OpenAI-compatible MaaS location, currently `global` |
-| `CHAT_MODEL_PROVIDER` | Chat route selector; `gemma4` uses Vertex AI Gemma 4 MaaS first |
+| `CHAT_MODEL_PROVIDER` | Guest chat route selector; `gemma4` uses Vertex AI Gemma 4 MaaS first |
+| `AUTHENTICATED_CHAT_PROVIDER` | Signed-in chat route selector; `lumo` uses Proton Lumo first |
+| `LUMO_CHAT_URL` | Proton Lumo chat completions URL |
+| `LUMO_CHAT_MODEL` | Authenticated Lumo model, currently `apertus-15` |
+| `LUMO_CHAT_TIMEOUT_MS` | Max time to wait for Lumo chat before Gemma 4 / Gemini fallback |
+| `LUMO_API_KEY` | Amplify secret for the Proton Lumo API bearer token |
 | `VISION_MODEL_PROVIDER` | Vision route selector; `gemma4` uses OpenAI-compatible route first |
 | `EXTRACTION_MODEL_PROVIDER` | Extraction route selector; currently `gemini` |
 | `GEMMA4_MAAS_MODEL` | Vertex Gemma MaaS model name |
@@ -86,19 +91,26 @@ npx ampx sandbox secret set APPLE_CLIENT_ID
 npx ampx sandbox secret set APPLE_TEAM_ID
 npx ampx sandbox secret set APPLE_KEY_ID
 npx ampx sandbox secret set APPLE_PRIVATE_KEY
+npx ampx sandbox secret set LUMO_API_KEY
 ```
 
 For hosted Amplify branches, set the corresponding secrets/environment variables in the Amplify Console for the correct app and branch. Keep dev/prod values separate when callback URLs, domains, or client IDs differ.
 
-Current LLM routing uses Vertex AI Gemma 4 MaaS for chat and vision:
+Current LLM routing uses Proton Lumo for signed-in chat, and Vertex AI Gemma 4 MaaS for guest chat and vision:
 
-- `CHAT_MODEL_PROVIDER=gemma4`
+- `AUTHENTICATED_CHAT_PROVIDER=lumo`
+- `LUMO_CHAT_MODEL=apertus-15`
+- `LUMO_CHAT_URL=https://lumo-api.proton.me/v1/chat/completions`
+- `LUMO_CHAT_TIMEOUT_MS=24000`
+- `LUMO_API_KEY` is an Amplify branch secret. Set it in Amplify Console for `dev` (and later for other branches) before signed-in chat can use Lumo.
+- `CHAT_MODEL_PROVIDER=gemma4` remains the guest chat default
 - `VISION_MODEL_PROVIDER=gemma4`
 - `GEMMA4_MAAS_MODEL=google/gemma-4-26b-a4b-it-maas`
 - `VERTEX_OPENAI_LOCATION=global`
 - `EXTRACTION_MODEL_PROVIDER=gemini` remains on Gemini for structured field extraction.
-- Chat and vision fall back to `gemini-2.5-flash-lite` if Gemma 4 errors, times out, or returns empty text.
-- `OPENAI_COMPAT_API_KEY` is no longer declared on the Lambda because chat no longer calls an external OpenAI-compatible proxy.
+- Signed-in chat falls back to Vertex Gemma 4, then `gemini-2.5-flash-lite`, if Lumo is missing a key, errors, times out, or returns empty text.
+- Guest chat and vision fall back to `gemini-2.5-flash-lite` if Gemma 4 errors, times out, or returns empty text.
+- `OPENAI_COMPAT_API_KEY` is no longer declared on the Lambda because guest chat no longer calls an external OpenAI-compatible proxy.
 
 Before rotating any value, confirm whether the old value is still needed by an existing mobile build. Mobile builds can keep older generated Cognito config until a new EAS/TestFlight/App Store build ships.
 
@@ -277,7 +289,7 @@ Do not create or store long-lived GCP service account keys for this Lambda path 
 
 ```bash
 git diff --cached
-git grep -n "GOOGLE_CLIENT_SECRET\|APPLE_PRIVATE_KEY\|OPENAI_COMPAT_API_KEY\|OPENAI_API_KEY" -- . ':!docs/environment-and-secrets.md'
+git grep -n "GOOGLE_CLIENT_SECRET\|APPLE_PRIVATE_KEY\|OPENAI_COMPAT_API_KEY\|OPENAI_API_KEY\|LUMO_API_KEY" -- . ':!docs/environment-and-secrets.md'
 ```
 
 The grep command above should only find variable names or safe placeholders, never real secret values.
