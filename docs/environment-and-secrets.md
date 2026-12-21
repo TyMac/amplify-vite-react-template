@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-21
 
-This document explains the Barista Amplify web/backend environment variables and secrets used for Cognito social sign-in and the LLM Lambda.
+This document explains the Barista Amplify web/backend environment variables and secrets used for Cognito social sign-in, the LLM Lambda, and nearby coffee shop lookup.
 
 Do **not** commit real secret values. Store secrets through Amplify/AWS-managed secret mechanisms and keep only variable names, console locations, and non-secret resource identifiers in source control.
 
@@ -11,6 +11,7 @@ Do **not** commit real secret values. Store secrets through Amplify/AWS-managed 
 - Cognito social-provider secrets are declared in `amplify/auth/resource.ts` with `secret(...)`.
 - Cognito custom-domain deployment variables are read in `amplify/backend.ts` from `process.env`.
 - LLM Lambda environment variables are declared in `amplify/function/gemini-api/resource.ts` and read in `amplify/function/gemini-api/handler.ts`.
+- Coffee shop Lambda environment variables are declared in `amplify/function/coffee-shops/resource.ts` and resolved in `amplify/function/coffee-shops/googlePlacesApiKey.ts`.
 - The frontend normally reads generated Amplify configuration from `amplify_outputs.json` / Amplify hosting outputs, not from hand-authored `VITE_` auth secrets.
 
 ## Secret and environment variable inventory
@@ -80,6 +81,15 @@ Defined in `amplify/function/gemini-api/resource.ts`; details and routing behavi
 | `AI_USAGE_LIMIT_TABLE_NAME` | Added in `amplify/backend.ts` from Amplify-managed DynamoDB table name |
 | `ANONYMOUS_DAILY_CHAT_LIMIT` | Optional handler override; defaults to `5` if not set |
 
+### Coffee shop Lambda environment variables
+
+Defined in `amplify/function/coffee-shops/resource.ts`. Nearby specialty coffee shop lookup uses the AppSync `searchCoffeeShops` query, which calls Google Places API (New) from this Lambda.
+
+| Name | Current/default use |
+| --- | --- |
+| `GOOGLE_PLACES_API_KEY` | Amplify secret for Google Places API (New) Text Search |
+| `GOOGLE_PLACES_TIMEOUT_MS` | Max time to wait for a Places searchText request; defaults to `12000` |
+
 ## Setting secrets for Amplify
 
 For local sandbox work, use the Amplify Gen 2 sandbox secret workflow, for example:
@@ -92,6 +102,7 @@ npx ampx sandbox secret set APPLE_TEAM_ID
 npx ampx sandbox secret set APPLE_KEY_ID
 npx ampx sandbox secret set APPLE_PRIVATE_KEY
 npx ampx sandbox secret set LUMO_API_KEY
+npx ampx sandbox secret set GOOGLE_PLACES_API_KEY
 ```
 
 For hosted Amplify branches, set the corresponding secrets/environment variables in the Amplify Console for the correct app and branch. Keep dev/prod values separate when callback URLs, domains, or client IDs differ.
@@ -104,6 +115,7 @@ Current LLM routing uses Proton Lumo for signed-in chat, and Vertex AI Gemma 4 M
 - `LUMO_CHAT_TIMEOUT_MS=24000`
 - `LUMO_API_KEY` is an Amplify branch secret. Set it in Amplify Console for `dev` (and later for other branches) before signed-in chat can use Lumo.
 - Amplify stores `LUMO_API_KEY` in Lambda as the placeholder `<value will be resolved during runtime>` and publishes SSM paths in `AMPLIFY_SSM_ENV_CONFIG`. The Gemini API handler resolves that secret from SSM at runtime and treats the placeholder as a missing key (`lumo_missing_key`).
+- `GOOGLE_PLACES_API_KEY` is an Amplify secret used only by the coffee-shops Lambda. The shared SSM path is `/amplify/shared/d1dfxp3jics5eo/GOOGLE_PLACES_API_KEY`. Amplify stores the same runtime placeholder in Lambda env, so the coffee-shops handler resolves the key from the branch SSM path and then `sharedPath`, and treats the placeholder as a missing key. The web and mobile clients never receive this key.
 - `CHAT_MODEL_PROVIDER=gemma4` remains the guest chat default
 - `VISION_MODEL_PROVIDER=gemma4`
 - `GEMMA4_MAAS_MODEL=google/gemma-4-26b-a4b-it-maas`
@@ -290,7 +302,7 @@ Do not create or store long-lived GCP service account keys for this Lambda path 
 
 ```bash
 git diff --cached
-git grep -n "GOOGLE_CLIENT_SECRET\|APPLE_PRIVATE_KEY\|OPENAI_COMPAT_API_KEY\|OPENAI_API_KEY\|LUMO_API_KEY" -- . ':!docs/environment-and-secrets.md'
+git grep -n "GOOGLE_CLIENT_SECRET\|APPLE_PRIVATE_KEY\|OPENAI_COMPAT_API_KEY\|OPENAI_API_KEY\|LUMO_API_KEY\|GOOGLE_PLACES_API_KEY" -- . ':!docs/environment-and-secrets.md'
 ```
 
 The grep command above should only find variable names or safe placeholders, never real secret values.

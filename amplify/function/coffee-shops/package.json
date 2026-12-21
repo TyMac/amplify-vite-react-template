@@ -1,0 +1,9 @@
+{
+  "name": "coffee-shops",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-ssm": "^3.953.0",
+    "@types/node": "^25.0.10"
+  }
+}

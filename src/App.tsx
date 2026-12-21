@@ -14,6 +14,7 @@ import JournalEntryDetail from "./pages/JournalEntryDetail";
 import FavoritesPage from "./pages/FavoritesPage";
 import ProfilePage from "./pages/ProfilePage";
 import CoffeeBatchPage from "./pages/CoffeeBatchPage";
+import CoffeeShopsPage from "./pages/CoffeeShopsPage";
 import "./App.css";
 
 function NavBar({ user, signOut }: { user?: { username?: string }; signOut?: () => void }) {
@@ -35,6 +36,7 @@ function NavBar({ user, signOut }: { user?: { username?: string }; signOut?: () 
     { to: "/journal", label: "Journal", active: location.pathname.startsWith("/journal") },
     { to: "/chat", label: "Coffee Talk", active: location.pathname.startsWith("/chat") && !location.pathname.startsWith("/chats") },
     { to: "/favorites", label: "Favorites", active: location.pathname === "/favorites" },
+    { to: "/shops", label: "Shops", active: location.pathname === "/shops" },
     { to: "/chats", label: "History", active: location.pathname === "/chats" },
   ];
 
@@ -196,6 +198,19 @@ function HomePage() {
               </Link>
 
               <Link
+                to="/shops"
+                className="card bg-base-100 border border-base-200 shadow-md hover:shadow-lg transition-shadow"
+              >
+                <div className="card-body items-center text-center py-6">
+                  <span className="text-2xl mb-2">📍</span>
+                  <h2 className="card-title text-lg font-medium text-coffee">Coffee Shops</h2>
+                  <p className="text-base-content/50 text-sm font-light">
+                    Find nearby specialty coffee shops
+                  </p>
+                </div>
+              </Link>
+
+              <Link
                 to="/chats"
                 className="card bg-base-100 border border-base-200 shadow-md hover:shadow-lg transition-shadow"
               >
@@ -308,6 +323,19 @@ function ProfilePageWrapper() {
   );
 }
 
+function CoffeeShopsPageWrapper() {
+  return (
+    <Authenticator socialProviders={["google", "apple"]}>
+      {({ signOut, user }) => (
+        <div className="min-h-screen bg-base-300">
+          <NavBar user={user} signOut={signOut} />
+          <CoffeeShopsPage />
+        </div>
+      )}
+    </Authenticator>
+  );
+}
+
 function CoffeeBatchWrapper() {
   return (
     <Authenticator>
@@ -337,6 +365,7 @@ function App() {
             <Route path="/journal/:id" element={<JournalEntryDetailWrapper />} />
             <Route path="/journal/:id/edit" element={<JournalEntryFormWrapper />} />
             <Route path="/favorites" element={<FavoritesPageWrapper />} />
+            <Route path="/shops" element={<CoffeeShopsPageWrapper />} />
             <Route path="/chats" element={<ChatsPage />} />
             <Route path="/profile" element={<ProfilePageWrapper />} />
             <Route path="/batches" element={<CoffeeBatchWrapper />} />

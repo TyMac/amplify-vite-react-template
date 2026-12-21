@@ -1,5 +1,6 @@
 import { type ClientSchema, a, defineData } from "@aws-amplify/backend";
 import { geminiApi } from "../function/gemini-api/resource";
+import { coffeeShops } from "../function/coffee-shops/resource";
 
 const schema = a.schema({
   // ============================================
@@ -449,6 +450,23 @@ const schema = a.schema({
       allow.publicApiKey(),
     ])
     .handler(a.handler.function(geminiApi)),
+
+  // ============================================
+  // COFFEE SHOPS - Nearby specialty shop lookup
+  // ============================================
+  searchCoffeeShops: a
+    .query()
+    .arguments({
+      latitude: a.float().required(),
+      longitude: a.float().required(),
+    })
+    .returns(a.string()) // JSON response
+    .authorization((allow) => [
+      allow.guest(),
+      allow.authenticated(),
+      allow.publicApiKey(),
+    ])
+    .handler(a.handler.function(coffeeShops)),
 });
 
 export type Schema = ClientSchema<typeof schema>;

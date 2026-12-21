@@ -8,8 +8,8 @@
     "build": "tsc && vite build",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview",
-    "test": "tsx scripts/test-guest-auth.ts && tsx scripts/test-lumo-chat-routing.ts && tsx scripts/test-lumo-api-key.ts",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p amplify/tsconfig.json && tsc --noEmit -p amplify/function/gemini-api/tsconfig.json"
+    "test": "tsx scripts/test-guest-auth.ts && tsx scripts/test-lumo-chat-routing.ts && tsx scripts/test-lumo-api-key.ts && tsx scripts/test-coffee-shops.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p amplify/tsconfig.json && tsc --noEmit -p amplify/function/gemini-api/tsconfig.json && tsc --noEmit -p amplify/function/coffee-shops/tsconfig.json"
   },
   "dependencies": {
     "@aws-amplify/ui-react": "~6.15.4",

@@ -5,12 +5,14 @@ import { CfnUserPoolDomain } from "aws-cdk-lib/aws-cognito";
 import { auth } from "./auth/resource";
 import { data } from "./data/resource";
 import { geminiApi } from "./function/gemini-api/resource";
+import { coffeeShops } from "./function/coffee-shops/resource";
 import { storage } from "./storage/resource";
 
 const backend = defineBackend({
   auth,
   data,
   geminiApi,
+  coffeeShops,
   storage,
 });
 
