@@ -1,6 +1,6 @@
 # Barista environment variables and secrets
 
-Last updated: 2026-05-27
+Last updated: 2026-12-21
 
 This document explains the Barista Amplify web/backend environment variables and secrets used for Cognito social sign-in and the LLM Lambda.
 
@@ -56,7 +56,7 @@ Defined in `amplify/function/gemini-api/resource.ts`; details and routing behavi
 | `SERVICE_ACCOUNT_EMAIL` | GCP service account impersonated by Lambda |
 | `VERTEX_LOCATION` | Gemini/RAG location, currently `us-south1` |
 | `VERTEX_OPENAI_LOCATION` | Vertex OpenAI-compatible MaaS location, currently `global` |
-| `CHAT_MODEL_PROVIDER` | Chat route selector; `gemma4` uses OpenAI-compatible route first |
+| `CHAT_MODEL_PROVIDER` | Chat route selector; `gemma4` uses Vertex AI Gemma 4 MaaS first |
 | `VISION_MODEL_PROVIDER` | Vision route selector; `gemma4` uses OpenAI-compatible route first |
 | `EXTRACTION_MODEL_PROVIDER` | Extraction route selector; currently `gemini` |
 | `GEMMA4_MAAS_MODEL` | Vertex Gemma MaaS model name |
@@ -65,7 +65,7 @@ Defined in `amplify/function/gemini-api/resource.ts`; details and routing behavi
 | `OPENAI_COMPAT_CHAT_MODEL` | Optional chat/extraction-specific override, read by handler if set |
 | `OPENAI_COMPAT_VISION_MODEL` | Optional vision-specific override, read by handler if set |
 | `OPENAI_COMPAT_PROVIDER_LABEL` | Metadata label returned to UI |
-| `OPENAI_COMPAT_API_KEY` / `OPENAI_API_KEY` | Bearer token for external OpenAI-compatible endpoints; declared with `secret("OPENAI_COMPAT_API_KEY")`; do not commit real values |
+| `OPENAI_COMPAT_API_KEY` / `OPENAI_API_KEY` | Optional bearer token for external OpenAI-compatible endpoints. Current Vertex Gemma 4 chat does not declare or use this secret. |
 | `RAG_ENABLED` | Set `false` to skip Vertex RAG retrieval |
 | `RAG_LOCATION` | RAG retrieval location, currently `us-south1` if set or defaulted |
 | `RAG_CORPUS` | Full Vertex RAG corpus resource path if overriding handler default |
@@ -90,14 +90,15 @@ npx ampx sandbox secret set APPLE_PRIVATE_KEY
 
 For hosted Amplify branches, set the corresponding secrets/environment variables in the Amplify Console for the correct app and branch. Keep dev/prod values separate when callback URLs, domains, or client IDs differ.
 
-Current dev LLM routing uses the Mac Studio Ollama proxy exposed through Home Assistant Cloudflared:
+Current LLM routing uses Vertex AI Gemma 4 MaaS for chat and vision:
 
-- `CHAT_MODEL_PROVIDER=ollama`
-- `OPENAI_COMPAT_CHAT_URL=https://llm.y337.org/v1/chat/completions`
-- `OPENAI_COMPAT_CHAT_MODEL=barista:latest`
-- `OPENAI_COMPAT_PROVIDER_LABEL=mac-studio-ollama`
-- `OPENAI_COMPAT_API_KEY` is stored as an Amplify/SSM SecureString secret, not committed.
-- `VISION_MODEL_PROVIDER=gemini` and `EXTRACTION_MODEL_PROVIDER=gemini` remain on Gemini for image analysis and structured field extraction.
+- `CHAT_MODEL_PROVIDER=gemma4`
+- `VISION_MODEL_PROVIDER=gemma4`
+- `GEMMA4_MAAS_MODEL=google/gemma-4-26b-a4b-it-maas`
+- `VERTEX_OPENAI_LOCATION=global`
+- `EXTRACTION_MODEL_PROVIDER=gemini` remains on Gemini for structured field extraction.
+- Chat and vision fall back to `gemini-2.5-flash-lite` if Gemma 4 errors, times out, or returns empty text.
+- `OPENAI_COMPAT_API_KEY` is no longer declared on the Lambda because chat no longer calls an external OpenAI-compatible proxy.
 
 Before rotating any value, confirm whether the old value is still needed by an existing mobile build. Mobile builds can keep older generated Cognito config until a new EAS/TestFlight/App Store build ships.
 

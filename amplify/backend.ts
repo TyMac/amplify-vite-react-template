@@ -14,6 +14,12 @@ const backend = defineBackend({
   storage,
 });
 
+// The previous AppSync DefaultApiKey expired and was deleted by AppSync, so
+// CloudFormation cannot update logical ID amplifyDataGraphQLAPIDefaultApiKey1C8ED374
+// in place. Override to a static new logical ID so deploy creates a fresh key
+// and keeps that key stable across later deploys.
+backend.data.resources.cfnResources.cfnApiKey?.overrideLogicalId("DefaultApiKey20261220");
+
 // Amplify Gen 2 enables Cognito Identity Pool guest access by default.
 // Keep it explicit so logged-out clients can use identityPool instead of
 // a static AppSync API key.

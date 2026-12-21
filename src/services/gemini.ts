@@ -34,8 +34,8 @@ export function getModelDisplayLabel(metadata: { modelUsed?: unknown; providerUs
   if (combined.includes("gemini")) return "Gemini";
 
   // Assistant bubble attribution is intended to show the concrete model that answered.
-  // For OpenAI-compatible/Ollama routes this is more useful than the provider label
-  // (for example: llama3.2:latest or gemma4:26b instead of mac-studio-ollama).
+  // For OpenAI-compatible routes this is more useful than the provider label
+  // (for example: google/gemma-4-26b-a4b-it-maas).
   if (modelUsed) return modelUsed;
 
   return providerUsed || "AI";

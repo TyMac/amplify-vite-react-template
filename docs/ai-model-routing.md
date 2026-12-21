@@ -1,4 +1,4 @@
-Last updated: 2026-05-25
+Last updated: 2026-12-21
 
 ## Amplify Backend Development Workflow (Required)
 
@@ -15,7 +15,7 @@ Never consider a backend change complete until the dev build succeeds and has be
 ---
 # Barista AI model routing, fallback, and attribution
 
-Last updated: 2026-05-25
+Last updated: 2026-12-21
 
 This document explains how Barista routes chat/vision requests across OpenAI-compatible endpoints, Gemma 4 on Vertex AI, and Gemini, how fallback works, and how the UI shows which model produced each assistant response.
 
@@ -54,17 +54,17 @@ Configured in `amplify/function/gemini-api/resource.ts` and deployed into the La
 
 | Variable | Purpose |
 | --- | --- |
-| `CHAT_MODEL_PROVIDER` | Set to `gemma4`, `openai-compatible`, `ollama`, or `custom-openai` to use the OpenAI-compatible route first for chat. Otherwise uses Gemini directly. |
+| `CHAT_MODEL_PROVIDER` | Set to `gemma4` to call Vertex AI Gemma 4 MaaS first. Set to `openai-compatible`, `ollama`, or `custom-openai` to use the OpenAI-compatible route first for chat. Otherwise uses Gemini directly. |
 | `VISION_MODEL_PROVIDER` | Set to `gemma4`, `openai-compatible`, `ollama`, or `custom-openai` to use the OpenAI-compatible route first for image analysis. Otherwise uses Gemini directly. |
 | `EXTRACTION_MODEL_PROVIDER` | Provider for `extractJournalFields`; defaults to `gemini` to preserve the existing structured-extraction behavior. |
-| `OPENAI_COMPAT_CHAT_URL` | Full `/chat/completions` URL for an OpenAI-compatible endpoint. Blank means use Vertex AI's OpenAI-compatible Gemma MaaS endpoint. |
+| `OPENAI_COMPAT_CHAT_URL` | Optional full `/chat/completions` URL for an external OpenAI-compatible endpoint. Unused for current `gemma4` chat, which forces Vertex AI. |
 | `OPENAI_COMPAT_MODEL` | Default model name for external OpenAI-compatible chat/vision/extraction requests. |
 | `OPENAI_COMPAT_CHAT_MODEL` | Optional chat/extraction-specific model override. Defaults to `OPENAI_COMPAT_MODEL`, then `GEMMA4_MAAS_MODEL`. |
 | `OPENAI_COMPAT_VISION_MODEL` | Optional vision-specific model override. Defaults to `OPENAI_COMPAT_MODEL`, then chat model. |
-| `OPENAI_COMPAT_PROVIDER_LABEL` | Metadata label returned to the UI for custom OpenAI-compatible endpoints; defaults to `openai-compatible`, configured as `gemma4` for current Vertex route. |
-| `OPENAI_COMPAT_API_KEY` / `OPENAI_API_KEY` | Optional bearer token for external OpenAI-compatible endpoints. Do not commit real values; set via Lambda/Amplify environment or secrets. |
-| `GEMMA4_MAAS_MODEL` | Backward-compatible Gemma 4 MaaS model default, currently `google/gemma-4-26b-a4b-it-maas`. |
-| `GEMMA4_CHAT_TIMEOUT_MS` | Max time to wait for OpenAI-compatible chat before fallback. Currently 8000 ms. |
+| `OPENAI_COMPAT_PROVIDER_LABEL` | Metadata label returned to the UI for custom OpenAI-compatible endpoints; defaults to `openai-compatible`. |
+| `OPENAI_COMPAT_API_KEY` / `OPENAI_API_KEY` | Optional bearer token for external OpenAI-compatible endpoints. Current Vertex Gemma 4 chat does not use this secret. |
+| `GEMMA4_MAAS_MODEL` | Gemma 4 MaaS model, currently `google/gemma-4-26b-a4b-it-maas`. |
+| `GEMMA4_CHAT_TIMEOUT_MS` | Max time to wait for Gemma 4 / OpenAI-compatible chat before fallback. Currently 20000 ms. |
 | `GEMMA4_VISION_TIMEOUT_MS` | Max time to wait for OpenAI-compatible vision before fallback. Currently 20000 ms. |
 | `VERTEX_LOCATION` | Gemini/RAG location, currently `us-south1`. Do not change casually because the RAG corpus lives there. |
 | `VERTEX_OPENAI_LOCATION` | Vertex OpenAI-compatible endpoint location for Gemma MaaS, currently `global`; only used when `OPENAI_COMPAT_CHAT_URL` is blank. |
@@ -88,9 +88,9 @@ console.info('Chat model selection started', {
 });
 ```
 
-If `CHAT_MODEL_PROVIDER` is `gemma4`, `openai-compatible`, `ollama`, or `custom-openai`, the Lambda sends an OpenAI-compatible `/chat/completions` payload.
+If `CHAT_MODEL_PROVIDER` is `gemma4`, the Lambda sends an OpenAI-compatible `/chat/completions` payload to Vertex AI Gemma 4 MaaS and ignores any custom chat URL. If `CHAT_MODEL_PROVIDER` is `openai-compatible`, `ollama`, or `custom-openai`, the Lambda uses the OpenAI-compatible route.
 
-Default behavior, with `OPENAI_COMPAT_CHAT_URL` blank, preserves the current Vertex AI Gemma MaaS endpoint:
+Default Vertex AI Gemma MaaS endpoint:
 
 ```ts
 https://aiplatform.googleapis.com/v1/projects/${GCP_PROJECT_ID}/locations/${VERTEX_OPENAI_LOCATION}/endpoints/openapi/chat/completions
@@ -173,22 +173,22 @@ If the OpenAI-compatible call succeeds and returns non-empty text, the response 
 
 If the OpenAI-compatible call times out, returns empty text, or throws, the Lambda falls back to Gemini Flash Lite:
 
-- fallback model: `gemini-2.0-flash-lite-001`
+- fallback model: `gemini-2.5-flash-lite`
 - fallback reason examples:
-  - `gemma_error:gemma4_chat_timeout_8000ms`
-  - `gemma_empty_response`
-  - `gemma_error:429`
-  - `gemma_error:403`
+  - `gemma4_error:gemma4_chat_timeout_20000ms`
+  - `gemma4_empty_response`
+  - `gemma4_error:429`
+  - `gemma4_error:403`
 
 Fallback response metadata example:
 
 ```json
 {
   "providerUsed": "gemini",
-  "modelUsed": "gemini-2.0-flash-lite-001",
+  "modelUsed": "gemini-2.5-flash-lite",
   "requestedProvider": "gemma4",
   "fallbackUsed": true,
-  "fallbackReason": "gemma_error:gemma4_chat_timeout_8000ms"
+  "fallbackReason": "gemma4_error:gemma4_chat_timeout_20000ms"
 }
 ```
 
@@ -198,7 +198,7 @@ Fallback response metadata example:
 
 - request Gemma 4 first when `VISION_MODEL_PROVIDER=gemma4`
 - wrap Gemma in `GEMMA4_VISION_TIMEOUT_MS`
-- fall back to `gemini-2.0-flash-001`
+- fall back to `gemini-2.5-flash-lite`
 
 Common fallback reasons:
 
@@ -213,7 +213,7 @@ Vision response metadata includes:
   "analysis": "...",
   "requestedProvider": "gemma4",
   "providerUsed": "gemini",
-  "modelUsed": "gemini-2.0-flash-001",
+  "modelUsed": "gemini-2.5-flash-lite",
   "fallbackUsed": true,
   "fallbackReason": "gemma_error:gemma4_vision_timeout_20000ms",
   "tokensUsed": 298,
@@ -229,14 +229,14 @@ Vision response metadata includes:
 Important latency implication:
 
 - A very short follow-up like `roast date is 5/5/2026` can still retrieve and inject a large context block.
-- Example observed on 2026-05-10: 11,226 chars of RAG context caused Gemma 4 chat to hit the 8000 ms timeout and fall back.
+- Large RAG context can still push Gemma 4 chat toward the timeout and fall back.
 
 If Gemma 4 keeps timing out even after the 1536-token chat cap, next candidates are:
 
 1. skip RAG for short/low-information follow-ups
 2. cap total injected RAG chars
 3. lower `similarityTopK`
-4. raise `GEMMA4_CHAT_TIMEOUT_MS` to 15000-20000 ms
+4. raise `GEMMA4_CHAT_TIMEOUT_MS` further if Vertex latency stays high
 
 ## Frontend model attribution
 
@@ -331,4 +331,4 @@ npm run build
 - Do not move `VERTEX_LOCATION` away from `us-south1` unless the RAG corpus also moves.
 - Do not call Gemma MaaS through the normal Gemini publisher endpoint; Gemma MaaS uses the OpenAI-compatible endpoint.
 - For external Ollama/Cloudflare/on-prem endpoints, set `OPENAI_COMPAT_CHAT_URL` to the full `/chat/completions` URL and keep API keys out of committed code.
-- If logs show `gemma4_chat_timeout_8000ms`, Gemma was selected and called. The failure was latency, not model selection.
+- If logs show `gemma4_chat_timeout_20000ms`, Gemma was selected and called. The failure was latency, not model selection.
