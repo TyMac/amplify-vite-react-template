@@ -119,6 +119,70 @@ function requiredEnv(name: string): string {
 /* AWS-backed store                                                    */
 /* ------------------------------------------------------------------ */
 
+/**
+ * The items of a route save: the settings Put (conditioned on this route's
+ * version), the audit Put, and a ConditionCheck on each *other* route, so a
+ * concurrent change anywhere fails the save. Each item is a distinct key,
+ * as DynamoDB requires.
+ */
+export function buildSaveTransactItems(
+  configTable: string,
+  auditTable: string,
+  route: RouteName,
+  item: StoredRoute,
+  expectedVersion: number,
+  audit: AuditEntry,
+  others: RouteVersion[],
+) {
+  const otherChecks = others.filter((other) => other.route !== route);
+  return [
+    {
+      Put: {
+        TableName: configTable,
+        Item: {
+          route: { S: route },
+          endpoints: { S: item.endpoints },
+          version: { N: String(item.version) },
+          updatedAt: { S: item.updatedAt || '' },
+          updatedBy: { S: item.updatedBy || '' },
+        },
+        ConditionExpression: expectedVersion === 0
+          ? 'attribute_not_exists(#route) OR #version = :expected'
+          : '#version = :expected',
+        // DynamoDB rejects names that the expression doesn't use.
+        ExpressionAttributeNames: (expectedVersion === 0
+          ? { '#route': 'route', '#version': 'version' }
+          : { '#version': 'version' }) as Record<string, string>,
+        ExpressionAttributeValues: { ':expected': { N: String(expectedVersion) } },
+      },
+    },
+    {
+      Put: {
+        TableName: auditTable,
+        Item: auditToItem(audit),
+        ConditionExpression: 'attribute_not_exists(sk)',
+      },
+    },
+    ...otherChecks.map((other) => ({
+      ConditionCheck: {
+        TableName: configTable,
+        Key: { route: { S: other.route } },
+        ConditionExpression: other.exists ? '#version = :v' : 'attribute_not_exists(#route)',
+        ExpressionAttributeNames: (other.exists ? { '#version': 'version' } : { '#route': 'route' }) as Record<string, string>,
+        ...(other.exists ? { ExpressionAttributeValues: { ':v': { N: String(other.version) } } } : {}),
+      },
+    })),
+  ];
+}
+
+function auditToItem(entry: AuditEntry) {
+  const item: Record<string, { S: string }> = {};
+  for (const [key, value] of Object.entries(entry)) {
+    if (value !== undefined && value !== null) item[key] = { S: String(value) };
+  }
+  return item;
+}
+
 function createAwsStore(): AdminStore {
   const configTable = requiredEnv('MODEL_ROUTING_TABLE_NAME');
   const auditTable = requiredEnv('MODEL_ROUTING_AUDIT_TABLE_NAME');
@@ -133,13 +197,6 @@ function createAwsStore(): AdminStore {
     const sdk = await import('@aws-sdk/client-ssm');
     if (!ssm) ssm = new sdk.SSMClient({});
     return { client: ssm, sdk };
-  };
-  const auditToItem = (entry: AuditEntry) => {
-    const item: Record<string, { S: string }> = {};
-    for (const [key, value] of Object.entries(entry)) {
-      if (value !== undefined && value !== null) item[key] = { S: String(value) };
-    }
-    return item;
   };
 
   return {
@@ -171,41 +228,7 @@ function createAwsStore(): AdminStore {
       const { client, sdk } = await dynamo();
       try {
         await client.send(new sdk.TransactWriteItemsCommand({
-          TransactItems: [
-            {
-              Put: {
-                TableName: configTable,
-                Item: {
-                  route: { S: route },
-                  endpoints: { S: item.endpoints },
-                  version: { N: String(item.version) },
-                  updatedAt: { S: item.updatedAt || '' },
-                  updatedBy: { S: item.updatedBy || '' },
-                },
-                ConditionExpression: expectedVersion === 0
-                  ? 'attribute_not_exists(#route) OR #version = :expected'
-                  : '#version = :expected',
-                ExpressionAttributeNames: { '#route': 'route', '#version': 'version' },
-                ExpressionAttributeValues: { ':expected': { N: String(expectedVersion) } },
-              },
-            },
-            {
-              Put: {
-                TableName: auditTable,
-                Item: auditToItem(audit),
-                ConditionExpression: 'attribute_not_exists(sk)',
-              },
-            },
-            ...others.map((other) => ({
-              ConditionCheck: {
-                TableName: configTable,
-                Key: { route: { S: other.route } },
-                ConditionExpression: other.exists ? '#version = :v' : 'attribute_not_exists(#route)',
-                ExpressionAttributeNames: (other.exists ? { '#version': 'version' } : { '#route': 'route' }) as Record<string, string>,
-                ...(other.exists ? { ExpressionAttributeValues: { ':v': { N: String(other.version) } } } : {}),
-              },
-            })),
-          ],
+          TransactItems: buildSaveTransactItems(configTable, auditTable, route, item, expectedVersion, audit, others),
         }));
       } catch (error) {
         const name = errorName(error);

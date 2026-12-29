@@ -96,46 +96,23 @@ Configured in `amplify/function/gemini-api/resource.ts` and `amplify/function/sh
 
 The old `OPENAI_COMPAT_*` variables are no longer read.
 
-## Authenticated Lumo chat route
+## Proton Lumo endpoint (seeded on signed-in chat)
 
-Signed-in callers are detected with `isAuthenticatedAppSyncRequest()`. When that check is true and `AUTHENTICATED_CHAT_PROVIDER=lumo`, `gemmaChat()` sends the same system prompt, RAG context, and conversation messages to Lumo:
+Signed-in callers (detected with `isAuthenticatedAppSyncRequest()`) use the `signedInChat` route. Its seed puts the `lumo` endpoint first: an `openai-compatible` endpoint with URL `LUMO_CHAT_URL`, model `apertus-15` and a 24 s timeout. Guests and API-key callers use `guestChat`, which has no Lumo endpoint unless an admin adds one.
 
 ```ts
 POST https://lumo-api.proton.me/v1/chat/completions
-Authorization: Bearer ${LUMO_API_KEY}
+Authorization: Bearer <key: admin-set SSM parameter, else the Amplify secret LUMO_API_KEY>
 Content-Type: application/json
 
-{
-  model: LUMO_CHAT_MODEL, // apertus-15
-  messages: [...],
-  max_tokens: maxOutputTokens
-}
+{ model: "apertus-15", messages: [...], max_tokens: maxOutputTokens }
 ```
 
-The Lumo body omits Gemma-only fields `chat_template_kwargs` and `reasoning`. The request uses `AbortController` with `LUMO_CHAT_TIMEOUT_MS`.
+The body omits Gemma-only fields (`chat_template_kwargs`, `reasoning`). On success the metadata is `providerUsed: "lumo"`, `requestedProvider: "lumo"`, `fallbackUsed: false`.
 
-If Lumo returns non-empty assistant content, response metadata is:
+If the key is missing (or still the Amplify placeholder `<value will be resolved during runtime>`), Lumo times out, returns an HTTP or network error, or returns empty content, the router logs the reason without the key and tries the next endpoint (seed: Gemma 4, then Gemini), for example `lumo_missing_key`, `lumo_timeout`, `lumo_error:503`, `lumo_empty_response`.
 
-```json
-{
-  "providerUsed": "lumo",
-  "modelUsed": "apertus-15",
-  "requestedProvider": "lumo",
-  "fallbackUsed": false,
-  "fallbackReason": null
-}
-```
-
-If `LUMO_API_KEY` is missing, still set to the Amplify runtime placeholder `<value will be resolved during runtime>`, Lumo times out, Lumo returns an HTTP or network error, or Lumo returns empty content, the Lambda logs the failure without the API key and falls through to the existing Vertex Gemma 4 then Gemini Flash Lite path. Fallback metadata keeps `requestedProvider: "lumo"` and `fallbackUsed: true`. Example fallback reasons:
-
-- `lumo_missing_key`
-- `lumo_timeout`
-- `lumo_error:503`
-- `lumo_empty_response`
-
-Guest and unauthenticated callers skip Lumo entirely and keep the existing Vertex Gemma 4 then Gemini Flash Lite path.
-
-AppSync still enforces a 30s resolver timeout, and the Lambda timeout is 60s. `LUMO_CHAT_TIMEOUT_MS=24000` is sized for observed `apertus-15` latency of about 19s. If Lumo hangs until that timeout, little AppSync time remains for fallback, so a late timeout can still surface as an AppSync error.
+Timing: AppSync stops at 30 s and the Lambda timeout is 60 s. The 24 s Lumo timeout covers observed `apertus-15` latency of about 19 s. Unused time carries forward, so a fast Lumo failure leaves Gemma 4 most of the budget; if Lumo uses its full 24 s, the fallbacks get the remaining few seconds, all within the 29 s request budget.
 
 ## Endpoint payloads
 

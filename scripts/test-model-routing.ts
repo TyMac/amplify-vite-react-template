@@ -515,6 +515,47 @@ async function main() {
   assert.deepEqual(audit.slice(auditBefore).map((e) => e.action), ["set_secret", "set_secret_failed"]);
   assert.ok(!JSON.stringify(audit).includes(SECRET.slice(0, 8)));
 
+  /* ===== 17a. The transaction checks only the other routes (never the item it writes) ===== */
+  const seenOthers: Array<Array<{ route: string; exists: boolean }>> = [];
+  const realSave = store.saveRoute.bind(store);
+  store.saveRoute = async (route: string, item: any, expectedVersion: number, entry: any, others: any[]) => {
+    seenOthers.push(others.map((o) => ({ route: o.route, exists: o.exists })));
+    assert.ok(!others.some((o) => o.route === route), "the saved route is not also condition-checked");
+    assert.equal(new Set(others.map((o) => o.route)).size, others.length, "each other route once");
+    return realSave(route, item, expectedVersion, entry, others);
+  };
+  table.delete("vision");
+  await admin.handler(adminEvent("adminSaveModelRoute", { route: "vision", endpoints: JSON.stringify(seed.vision), expectedVersion: 0 }));
+  assert.deepEqual(seenOthers.at(-1)!.map((o) => o.route).sort(), ["extraction", "guestChat", "signedInChat"]);
+  store.saveRoute = realSave;
+
+  /* ===== 17b. The real DynamoDB transaction items are valid ===== */
+  const auditEntry = { scope: "model-routing", sk: "t#1", changedAt: "t", actorSub: "a", actorEmail: "", action: "save_route" as const };
+  for (const expected of [0, 3]) {
+    const others = [
+      { route: "guestChat" as const, version: 0, exists: false },
+      { route: "vision" as const, version: 2, exists: true },
+      { route: "extraction" as const, version: 0, exists: true },
+      { route: "signedInChat" as const, version: 9, exists: true }, // self: must be dropped
+    ];
+    const items = admin.buildSaveTransactItems("cfg", "aud", "signedInChat", { endpoints: "[]", version: expected + 1 }, expected, auditEntry, others) as any[];
+    const keys = items.map((it) => {
+      const op = it.Put || it.ConditionCheck;
+      return `${op.TableName}|${JSON.stringify(op.Key ?? (op.TableName === "cfg" ? { route: op.Item.route } : { sk: op.Item.sk }))}`;
+    });
+    assert.equal(new Set(keys).size, keys.length, "no two operations on one item");
+    assert.equal(items.length, 5, "settings put, audit put, three other-route checks");
+    for (const it of items) {
+      const op = it.Put || it.ConditionCheck;
+      const expr = String(op.ConditionExpression || "");
+      for (const name of Object.keys(op.ExpressionAttributeNames || {})) assert.ok(expr.includes(name), `${name} used in "${expr}"`);
+      for (const value of Object.keys(op.ExpressionAttributeValues || {})) assert.ok(expr.includes(value), `${value} used in "${expr}"`);
+      for (const token of expr.match(/[#:][a-z]+/g) || []) {
+        assert.ok(token in (token.startsWith("#") ? op.ExpressionAttributeNames : op.ExpressionAttributeValues), `${token} defined`);
+      }
+    }
+  }
+
   /* ===== 17. A save fails if another route changed after the cross-route check ===== */
   const guestVersion = table.get("guestChat")?.version ?? 0;
   beforeSave = () => {
