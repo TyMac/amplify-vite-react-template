@@ -15,6 +15,8 @@ import FavoritesPage from "./pages/FavoritesPage";
 import ProfilePage from "./pages/ProfilePage";
 import CoffeeBatchPage from "./pages/CoffeeBatchPage";
 import CoffeeShopsPage from "./pages/CoffeeShopsPage";
+import AdminModelsPage from "./pages/AdminModelsPage";
+import { useIsAdmin } from "./utils/adminGroup";
 import "./App.css";
 
 function NavBar({ user, signOut }: { user?: { username?: string }; signOut?: () => void }) {
@@ -28,6 +30,7 @@ function NavBar({ user, signOut }: { user?: { username?: string }; signOut?: () 
       .catch(() => setEmail(null));
   }, [user]);
 
+  const isAdmin = useIsAdmin(Boolean(user));
   const displayName = email ?? user?.username ?? "";
   const initial = displayName.charAt(0).toUpperCase();
 
@@ -88,6 +91,16 @@ function NavBar({ user, signOut }: { user?: { username?: string }; signOut?: () 
                   Profile &amp; Preferences
                 </Link>
               </li>
+              {isAdmin && (
+                <li>
+                  <Link
+                    to="/admin/models"
+                    className="block w-full text-left px-3 py-2 text-sm hover:bg-base-200 rounded-lg transition-colors"
+                  >
+                    Admin: AI models
+                  </Link>
+                </li>
+              )}
               <li>
                 <button
                   onClick={signOut}
@@ -132,6 +145,16 @@ function NavBar({ user, signOut }: { user?: { username?: string }; signOut?: () 
                     Profile &amp; Preferences
                   </Link>
                 </li>
+                {isAdmin && (
+                  <li>
+                    <Link
+                      to="/admin/models"
+                      className="block w-full text-left px-3 py-2 text-sm hover:bg-base-200 rounded-lg transition-colors"
+                    >
+                      Admin: AI models
+                    </Link>
+                  </li>
+                )}
                 <li>
                   <button
                     onClick={signOut}
@@ -351,6 +374,19 @@ function CoffeeBatchWrapper() {
   );
 }
 
+function AdminModelsWrapper() {
+  return (
+    <Authenticator>
+      {({ signOut, user }) => (
+        <div className="min-h-screen bg-base-300">
+          <NavBar user={user} signOut={signOut} />
+          <AdminModelsPage />
+        </div>
+      )}
+    </Authenticator>
+  );
+}
+
 function App() {
   return (
     <ThemeProvider>
@@ -370,6 +406,7 @@ function App() {
             <Route path="/profile" element={<ProfilePageWrapper />} />
             <Route path="/batches" element={<CoffeeBatchWrapper />} />
             <Route path="/batches/:batchId" element={<CoffeeBatchWrapper />} />
+            <Route path="/admin/models" element={<AdminModelsWrapper />} />
           </Routes>
         </BrowserRouter>
       </TimezoneProvider>

@@ -1,6 +1,7 @@
 import { type ClientSchema, a, defineData } from "@aws-amplify/backend";
 import { geminiApi } from "../function/gemini-api/resource";
 import { coffeeShops } from "../function/coffee-shops/resource";
+import { modelAdmin } from "../function/model-admin/resource";
 
 const schema = a.schema({
   // ============================================
@@ -450,6 +451,58 @@ const schema = a.schema({
       allow.publicApiKey(),
     ])
     .handler(a.handler.function(geminiApi)),
+
+  // ============================================
+  // AI MODEL ENDPOINT SETTINGS - admin group only (story A1)
+  // Responses are JSON strings. No operation returns a key or header value.
+  // ============================================
+  adminGetModelRouting: a
+    .query()
+    .returns(a.string())
+    .authorization((allow) => [allow.groups(["admin"])])
+    .handler(a.handler.function(modelAdmin)),
+
+  adminListModelRoutingAudit: a
+    .query()
+    .arguments({
+      limit: a.integer(),
+      nextToken: a.string(),
+    })
+    .returns(a.string())
+    .authorization((allow) => [allow.groups(["admin"])])
+    .handler(a.handler.function(modelAdmin)),
+
+  adminSaveModelRoute: a
+    .mutation()
+    .arguments({
+      route: a.string().required(), // signedInChat | guestChat | vision | extraction
+      endpoints: a.string().required(), // JSON list, primary first
+      expectedVersion: a.integer().required(),
+    })
+    .returns(a.string())
+    .authorization((allow) => [allow.groups(["admin"])])
+    .handler(a.handler.function(modelAdmin)),
+
+  adminSetEndpointSecret: a
+    .mutation()
+    .arguments({
+      endpointId: a.string().required(),
+      kind: a.string().required(), // api-key | cf-access-client-id | cf-access-client-secret
+      value: a.string().required(),
+    })
+    .returns(a.string())
+    .authorization((allow) => [allow.groups(["admin"])])
+    .handler(a.handler.function(modelAdmin)),
+
+  adminClearEndpointSecret: a
+    .mutation()
+    .arguments({
+      endpointId: a.string().required(),
+      kind: a.string().required(),
+    })
+    .returns(a.string())
+    .authorization((allow) => [allow.groups(["admin"])])
+    .handler(a.handler.function(modelAdmin)),
 
   // ============================================
   // COFFEE SHOPS - Nearby specialty shop lookup

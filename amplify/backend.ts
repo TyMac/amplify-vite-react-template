@@ -1,11 +1,14 @@
 import { defineBackend } from "@aws-amplify/backend";
 import { PolicyStatement, Effect } from "aws-cdk-lib/aws-iam";
-import { Stack } from "aws-cdk-lib";
+import { Aws, RemovalPolicy, Stack } from "aws-cdk-lib";
+import { AttributeType, BillingMode, Table } from "aws-cdk-lib/aws-dynamodb";
+import type { Function as LambdaFunction } from "aws-cdk-lib/aws-lambda";
 import { CfnUserPoolDomain } from "aws-cdk-lib/aws-cognito";
 import { auth } from "./auth/resource";
 import { data } from "./data/resource";
 import { geminiApi } from "./function/gemini-api/resource";
 import { coffeeShops } from "./function/coffee-shops/resource";
+import { modelAdmin } from "./function/model-admin/resource";
 import { storage } from "./storage/resource";
 
 const backend = defineBackend({
@@ -13,6 +16,7 @@ const backend = defineBackend({
   data,
   geminiApi,
   coffeeShops,
+  modelAdmin,
   storage,
 });
 
@@ -93,5 +97,89 @@ backend.geminiApi.resources.lambda.addToRolePolicy(
     effect: Effect.ALLOW,
     actions: ["dynamodb:GetItem", "dynamodb:UpdateItem"],
     resources: [aiUsageLimitL2Table.tableArn],
+  }),
+);
+
+// ============================================
+// AI model endpoint settings (story A1)
+// ============================================
+// Both tables live in the data stack, next to the two Lambdas that use them.
+// AppSync has no data source for either table: only the admin resolver and
+// the chat Lambda can read the settings, and only admins (through the admin
+// resolver) can read the audit log. No key or header value is stored in them.
+const modelRoutingStack = Stack.of(backend.geminiApi.resources.lambda);
+
+const modelRoutingTable = new Table(modelRoutingStack, "ModelRoutingSettings", {
+  partitionKey: { name: "route", type: AttributeType.STRING },
+  billingMode: BillingMode.PAY_PER_REQUEST,
+  pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+  removalPolicy: RemovalPolicy.RETAIN,
+});
+
+const modelRoutingAuditTable = new Table(modelRoutingStack, "ModelRoutingAudit", {
+  partitionKey: { name: "scope", type: AttributeType.STRING },
+  sortKey: { name: "sk", type: AttributeType.STRING },
+  billingMode: BillingMode.PAY_PER_REQUEST,
+  pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+  removalPolicy: RemovalPolicy.RETAIN,
+});
+
+// Endpoint keys: SSM SecureString parameters (standard tier) under one
+// prefix per backend. The admin Lambda can write and delete them but not read
+// them; the chat Lambda can read them but not write them.
+const modelEndpointSecretPrefix = `/barizta/model-endpoints/${modelRoutingTable.tableName}`;
+const modelEndpointSecretArn = `arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter${modelEndpointSecretPrefix}/*`;
+
+const chatLambda = backend.geminiApi.resources.lambda as LambdaFunction;
+chatLambda.addEnvironment("MODEL_ROUTING_TABLE_NAME", modelRoutingTable.tableName);
+chatLambda.addEnvironment("MODEL_ENDPOINT_SECRET_PREFIX", modelEndpointSecretPrefix);
+chatLambda.addToRolePolicy(
+  new PolicyStatement({
+    effect: Effect.ALLOW,
+    actions: ["dynamodb:GetItem"],
+    resources: [modelRoutingTable.tableArn],
+  }),
+);
+chatLambda.addToRolePolicy(
+  new PolicyStatement({
+    effect: Effect.ALLOW,
+    actions: ["ssm:GetParameters", "ssm:GetParameter"],
+    resources: [modelEndpointSecretArn],
+  }),
+);
+
+const adminLambda = backend.modelAdmin.resources.lambda as LambdaFunction;
+adminLambda.addEnvironment("MODEL_ROUTING_TABLE_NAME", modelRoutingTable.tableName);
+adminLambda.addEnvironment("MODEL_ROUTING_AUDIT_TABLE_NAME", modelRoutingAuditTable.tableName);
+adminLambda.addEnvironment("MODEL_ENDPOINT_SECRET_PREFIX", modelEndpointSecretPrefix);
+adminLambda.addEnvironment("USER_POOL_ID", backend.auth.resources.userPool.userPoolId);
+adminLambda.addToRolePolicy(
+  new PolicyStatement({
+    effect: Effect.ALLOW,
+    actions: ["dynamodb:BatchGetItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:ConditionCheckItem"],
+    resources: [modelRoutingTable.tableArn],
+  }),
+);
+adminLambda.addToRolePolicy(
+  new PolicyStatement({
+    effect: Effect.ALLOW,
+    actions: ["dynamodb:PutItem", "dynamodb:Query"],
+    resources: [modelRoutingAuditTable.tableArn],
+  }),
+);
+adminLambda.addToRolePolicy(
+  new PolicyStatement({
+    effect: Effect.ALLOW,
+    actions: ["ssm:PutParameter", "ssm:DeleteParameter"],
+    resources: [modelEndpointSecretArn],
+  }),
+);
+// DescribeParameters returns names and descriptions only (never values) and
+// can't be limited to a path in IAM.
+adminLambda.addToRolePolicy(
+  new PolicyStatement({
+    effect: Effect.ALLOW,
+    actions: ["ssm:DescribeParameters"],
+    resources: ["*"],
   }),
 );
