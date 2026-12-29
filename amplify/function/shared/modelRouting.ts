@@ -333,3 +333,40 @@ export function isAdminAppSyncRequest(
       : [];
   return groups.includes('admin');
 }
+
+/* ------------------------------------------------------------------ */
+/* Keys bound to a URL (story A2)                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * An endpoint key is stored together with the URL it was set for, in the same
+ * SSM value, so the binding and the key change together. The chat Lambda
+ * sends a key only to that exact URL: a key never follows its endpoint id to
+ * another URL, whatever the order of saves, key changes or cache expiry.
+ */
+export function wrapBoundSecret(url: string, value: string): string {
+  return JSON.stringify({ v: 1, url, value });
+}
+
+export type BoundSecretState = 'ok' | 'missing' | 'unbound' | 'url_mismatch';
+
+export function unwrapBoundSecret(raw: string | undefined, url: string | undefined): { value: string; state: BoundSecretState } {
+  if (!raw) return { value: '', state: 'missing' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { value: '', state: 'unbound' }; // a plain value from before A2: never sent
+  }
+  const envelope = parsed as { v?: unknown; url?: unknown; value?: unknown } | null;
+  if (!envelope || envelope.v !== 1 || typeof envelope.url !== 'string' || typeof envelope.value !== 'string' || !envelope.value) {
+    return { value: '', state: 'unbound' };
+  }
+  if (!url || envelope.url !== url) return { value: '', state: 'url_mismatch' };
+  return { value: envelope.value, state: 'ok' };
+}
+
+/** The seeded Lumo URL: the legacy Amplify secret is sent only there. */
+export function legacyLumoUrl(env: Env): string {
+  return String(env.LUMO_CHAT_URL || DEFAULT_LUMO_CHAT_URL).trim() || DEFAULT_LUMO_CHAT_URL;
+}

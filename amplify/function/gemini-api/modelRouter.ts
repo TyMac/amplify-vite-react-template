@@ -13,6 +13,8 @@
  */
 import {
   buildSeedRoutes,
+  legacyLumoUrl,
+  unwrapBoundSecret,
   type ModelEndpoint,
   type RouteConfig,
   type RouteName,
@@ -21,7 +23,7 @@ import {
   validateRouteEndpoints,
 } from '../shared/modelRouting';
 import { EndpointSafetyError, safePostJson, statusClass } from '../shared/endpointSafety';
-import { normalizeLumoApiKey, resolveLumoApiKey } from './lumoApiKey';
+import { normalizeLumoApiKey, readLumoApiKeyFresh, resolveLumoApiKey } from './lumoApiKey';
 
 declare const process: { env: Record<string, string | undefined> };
 
@@ -45,7 +47,7 @@ export type RouteItem = {
 };
 
 type RouterDeps = {
-  getRouteItem?: (tableName: string, route: RouteName) => Promise<RouteItem | null>;
+  getRouteItem?: (tableName: string, route: RouteName, options?: { consistent?: boolean }) => Promise<RouteItem | null>;
   getSecrets?: (names: string[]) => Promise<Record<string, string>>;
   now?: () => number;
 };
@@ -65,12 +67,13 @@ function now(): number {
 }
 
 let dynamoClient: unknown = null;
-async function defaultGetRouteItem(tableName: string, route: RouteName): Promise<RouteItem | null> {
+async function defaultGetRouteItem(tableName: string, route: RouteName, options: { consistent?: boolean } = {}): Promise<RouteItem | null> {
   const { DynamoDBClient, GetItemCommand } = await import('@aws-sdk/client-dynamodb');
   if (!dynamoClient) dynamoClient = new DynamoDBClient({});
   const response = await (dynamoClient as InstanceType<typeof DynamoDBClient>).send(new GetItemCommand({
     TableName: tableName,
     Key: { route: { S: route } },
+    ConsistentRead: options.consistent === true,
   }));
   if (!response.Item) return null;
   return {
@@ -144,17 +147,56 @@ export async function loadRouteConfig(route: RouteName): Promise<RouteConfig> {
   return config;
 }
 
+export class SettingsReadError extends Error {
+  constructor(public readonly errorType: 'settings_read_error' | 'settings_invalid') {
+    super(errorType);
+    this.name = 'SettingsReadError';
+  }
+}
+
+/**
+ * For the test button: a strongly consistent read of what is saved now, with
+ * no cache and no silent fallback. A missing row is the seed (as in chat); an
+ * unreadable or invalid row is an error, not the seed.
+ */
+export async function loadRouteConfigStrict(route: RouteName): Promise<RouteConfig> {
+  const tableName = String(process.env.MODEL_ROUTING_TABLE_NAME || '').trim();
+  if (!tableName) return seedConfig(route);
+  let item: RouteItem | null;
+  try {
+    item = await (deps.getRouteItem || defaultGetRouteItem)(tableName, route, { consistent: true });
+  } catch {
+    throw new SettingsReadError('settings_read_error');
+  }
+  if (!item || !item.endpoints) return seedConfig(route);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(item.endpoints);
+  } catch {
+    throw new SettingsReadError('settings_invalid');
+  }
+  const validation = validateRouteEndpoints(route, raw, { seedEndpoints: buildSeedRoutes(process.env)[route] });
+  if (!validation.ok) throw new SettingsReadError('settings_invalid');
+  return { route, endpoints: validation.endpoints, version: Number(item.version || 0), source: 'table', updatedAt: item.updatedAt, updatedBy: item.updatedBy };
+}
+
 export type EndpointSecrets = {
   apiKey: string;
   cfAccessClientId: string;
   cfAccessClientSecret: string;
+  /** A stored key exists but was set for another URL (or before A2): it is not used. */
+  bindingMismatch: boolean;
 };
 
-async function readSecrets(names: string[]): Promise<Record<string, string>> {
+/**
+ * Raw SSM values (the bound envelopes), cached for a minute. `fresh` skips the
+ * cache and throws on a read error instead of treating the key as missing.
+ */
+async function readSecrets(names: string[], fresh = false): Promise<Record<string, string>> {
   const result: Record<string, string> = {};
   const missing: string[] = [];
   for (const name of names) {
-    const cached = secretCache.get(name);
+    const cached = fresh ? undefined : secretCache.get(name);
     if (cached && now() - cached.at < SECRET_CACHE_TTL_MS) {
       result[name] = cached.value;
     } else {
@@ -166,11 +208,12 @@ async function readSecrets(names: string[]): Promise<Record<string, string>> {
   try {
     const values = await (deps.getSecrets || defaultGetSecrets)(missing);
     for (const name of missing) {
-      const value = normalizeLumoApiKey(values[name]);
+      const value = values[name] || '';
       secretCache.set(name, { at: now(), value });
       result[name] = value;
     }
   } catch (error) {
+    if (fresh) throw error;
     // Treat as missing so the router fails over. Never log values or names' contents.
     console.error('Model endpoint keys could not be read from SSM', {
       errorName: error instanceof Error ? error.name : 'unknown',
@@ -180,29 +223,38 @@ async function readSecrets(names: string[]): Promise<Record<string, string>> {
   return result;
 }
 
-export async function resolveEndpointSecrets(endpoint: ModelEndpoint): Promise<EndpointSecrets> {
+/**
+ * The keys for one endpoint, each used only if it was set for this endpoint's
+ * exact URL. Checked on every call, so neither cache can move a key to a new URL.
+ */
+export async function resolveEndpointSecrets(endpoint: ModelEndpoint, options: { fresh?: boolean } = {}): Promise<EndpointSecrets> {
   const prefix = String(process.env.MODEL_ENDPOINT_SECRET_PREFIX || '').trim();
   const kinds: SecretKind[] = ['api-key'];
   if (endpoint.useCloudflareAccess) kinds.push('cf-access-client-id', 'cf-access-client-secret');
 
   const names = prefix ? kinds.map((kind) => secretParameterName(prefix, endpoint.id, kind)) : [];
-  const values = names.length ? await readSecrets(names) : {};
-  const valueOf = (kind: SecretKind) => (prefix ? values[secretParameterName(prefix, endpoint.id, kind)] || '' : '');
+  const values = names.length ? await readSecrets(names, options.fresh === true) : {};
+  let bindingMismatch = false;
+  const valueOf = (kind: SecretKind) => {
+    if (!prefix) return '';
+    const bound = unwrapBoundSecret(values[secretParameterName(prefix, endpoint.id, kind)], endpoint.baseUrl);
+    if (bound.state === 'url_mismatch' || bound.state === 'unbound') bindingMismatch = true;
+    return normalizeLumoApiKey(bound.value);
+  };
 
   let apiKey = valueOf('api-key');
-  if (!apiKey && endpoint.legacySecret === 'LUMO_API_KEY') {
-    apiKey = normalizeLumoApiKey(await resolveLumoApiKey());
+  const cfAccessClientId = valueOf('cf-access-client-id');
+  const cfAccessClientSecret = valueOf('cf-access-client-secret');
+  // The legacy Amplify secret only ever goes to the seeded Lumo URL.
+  if (!apiKey && endpoint.legacySecret === 'LUMO_API_KEY' && endpoint.baseUrl === legacyLumoUrl(process.env)) {
+    apiKey = normalizeLumoApiKey(options.fresh ? await readLumoApiKeyFresh() : await resolveLumoApiKey());
   }
-  return {
-    apiKey,
-    cfAccessClientId: valueOf('cf-access-client-id'),
-    cfAccessClientSecret: valueOf('cf-access-client-secret'),
-  };
+  return { apiKey, cfAccessClientId, cfAccessClientSecret, bindingMismatch };
 }
 
 export class MissingKeyError extends Error {
-  constructor() {
-    super('missing_key');
+  constructor(public readonly reason: 'missing_key' | 'key_url_mismatch' = 'missing_key') {
+    super(reason);
     this.name = 'MissingKeyError';
   }
 }
@@ -233,7 +285,9 @@ export function classifyEndpointFailure(endpointId: string, error: unknown): str
     status?: number;
     response?: { status?: number };
   };
-  if (failure.name === 'MissingKeyError') return `${endpointId}_missing_key`;
+  if (failure.name === 'MissingKeyError') {
+    return `${endpointId}_${(error as MissingKeyError).reason === 'key_url_mismatch' ? 'key_url_mismatch' : 'missing_key'}`;
+  }
   if (error instanceof EndpointSafetyError && error.errorType !== 'timeout') {
     return `${endpointId}_error:${error.errorType}`;
   }
@@ -378,10 +432,8 @@ export async function callOpenAICompatibleEndpoint(
     throw new Error('not an openai-compatible endpoint');
   }
   const secrets = await resolveEndpointSecrets(endpoint);
-  if (!secrets.apiKey) throw new MissingKeyError();
-  if (endpoint.useCloudflareAccess && (!secrets.cfAccessClientId || !secrets.cfAccessClientSecret)) {
-    throw new MissingKeyError();
-  }
+  const missing = !secrets.apiKey || (endpoint.useCloudflareAccess && (!secrets.cfAccessClientId || !secrets.cfAccessClientSecret));
+  if (missing) throw new MissingKeyError(secrets.bindingMismatch ? 'key_url_mismatch' : 'missing_key');
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${secrets.apiKey}`,
@@ -429,50 +481,35 @@ export async function callOpenAICompatibleEndpoint(
 export const TEST_MAX_RESPONSE_BYTES = 64 * 1024;
 export const TEST_MAX_TIMEOUT_MS = 10_000;
 
+/** Only a status class and an error type: never a body, header, URL or key. */
 export type EndpointTestResult = {
-  route: RouteName;
-  endpointId: string;
   /** "2xx", "4xx" ...; null when no HTTP response arrived. */
   statusClass: string | null;
-  /** "ok" or one fixed failure type. Never a body, header, URL or key. */
+  /** "ok" or one fixed failure type. */
   errorType: string;
-  latencyMs: number;
 };
 
-/**
- * Send one small request to a saved OpenAI-compatible endpoint, the same way
- * chat would (same URL checks, keys and headers), and report only the status
- * class and an error type. Runs in the chat Lambda because only its role can
- * read endpoint keys. Vertex AI and Gemini endpoints are not tested here.
- */
 export async function testModelEndpoint(route: RouteName, endpointId: string): Promise<EndpointTestResult> {
-  routeCache.delete(route); // test what is saved now, not a cached copy
-  const config = await loadRouteConfig(route);
-  const started = now();
-  const result = (statusClassValue: string | null, errorType: string): EndpointTestResult => ({
-    route,
-    endpointId,
-    statusClass: statusClassValue,
-    errorType,
-    latencyMs: Math.max(0, now() - started),
-  });
+  const result = (statusClassValue: string | null, errorType: string): EndpointTestResult => ({ statusClass: statusClassValue, errorType });
 
+  let config: RouteConfig;
+  try {
+    config = await loadRouteConfigStrict(route);
+  } catch (error) {
+    return result(null, error instanceof SettingsReadError ? error.errorType : 'settings_read_error');
+  }
   const endpoint = config.endpoints.find((entry) => entry.id === endpointId);
   if (!endpoint) return result(null, 'not_on_route');
   if (endpoint.type !== 'openai-compatible' || !endpoint.baseUrl) return result(null, 'not_applicable');
 
-  // Test the keys stored now: drop this endpoint's cached values first.
-  for (const name of [...secretCache.keys()]) {
-    if (name.includes(`/${endpoint.id}/`)) secretCache.delete(name);
-  }
   let secrets: EndpointSecrets;
   try {
-    secrets = await resolveEndpointSecrets(endpoint);
+    secrets = await resolveEndpointSecrets(endpoint, { fresh: true });
   } catch {
     return result(null, 'key_read_error');
   }
   if (!secrets.apiKey || (endpoint.useCloudflareAccess && (!secrets.cfAccessClientId || !secrets.cfAccessClientSecret))) {
-    return result(null, 'missing_key');
+    return result(null, secrets.bindingMismatch ? 'key_url_mismatch' : 'missing_key');
   }
   const headers: Record<string, string> = {
     Authorization: `Bearer ${secrets.apiKey}`,

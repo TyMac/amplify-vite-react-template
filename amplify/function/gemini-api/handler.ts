@@ -408,10 +408,10 @@ async function adminTestModelEndpoint(args: Record<string, unknown>, event: any)
   const route = args.route;
   const endpointId = String(args.endpointId ?? '');
   if (!isRouteName(route) || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(endpointId)) {
-    return JSON.stringify({ errorType: 'invalid_request', statusClass: null, latencyMs: 0 });
+    return JSON.stringify({ statusClass: null, errorType: 'invalid_request' });
   }
   const result = await testModelEndpoint(route, endpointId);
-  console.info('Model endpoint tested', { ...result, actorSub: event?.identity?.claims?.sub });
+  console.info('Model endpoint tested', { route, endpointId, ...result, actorSub: event?.identity?.claims?.sub });
   return JSON.stringify(result);
 }
 

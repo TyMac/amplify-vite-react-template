@@ -231,9 +231,12 @@ const systemLookup: LookupFn = (hostname, options, callback) => dnsLookup(hostna
 /**
  * A `lookup` for node:https that returns only public addresses. Every address
  * the resolver returns must be public, or the whole lookup fails; the socket
- * then connects to one of exactly these addresses.
+ * then connects to one of exactly these addresses. Node calls it with
+ * `{ all: true }` when it tries several addresses (autoSelectFamily), and
+ * without `all` otherwise; both callback shapes are supported.
+ * `isBlocked` is replaceable for tests only.
  */
-export function createSafeLookup(resolve: LookupFn = systemLookup) {
+export function createSafeLookup(resolve: LookupFn = systemLookup, isBlocked: (address: string) => boolean = isBlockedAddress) {
   return (
     hostname: string,
     options: { family?: number | string; all?: boolean } | number | undefined,
@@ -243,7 +246,7 @@ export function createSafeLookup(resolve: LookupFn = systemLookup) {
     const family = opts.family === 'IPv4' ? 4 : opts.family === 'IPv6' ? 6 : Number(opts.family) || 0;
     const literal = isIP(hostname);
     const done = (addresses: LookupAddress[]) => {
-      if (!addresses.length || addresses.some((entry) => isBlockedAddress(entry.address))) {
+      if (!addresses.length || addresses.some((entry) => isBlocked(entry.address))) {
         const error = new EndpointSafetyError('blocked_address') as NodeJS.ErrnoException;
         error.code = 'EBLOCKEDADDRESS';
         callback(error, opts.all ? [] : '', undefined);

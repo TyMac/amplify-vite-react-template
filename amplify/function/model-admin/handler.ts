@@ -33,6 +33,7 @@ import {
   secretParameterName,
   summarizeOrder,
   validateRouteEndpoints,
+  wrapBoundSecret,
 } from '../shared/modelRouting';
 
 declare const process: { env: Record<string, string | undefined> };
@@ -523,16 +524,15 @@ async function saveRoute(args: Record<string, unknown>, actor: Actor) {
 
 /**
  * Story A2 checks for each OpenAI-compatible endpoint in a save:
- * - A URL that is new (not already on a route, seeded or saved) must resolve,
- *   on both A and AAAA, to public addresses only. URLs already in use were
- *   checked when first saved; every request checks again at connect time.
- * - Keys stay with the URL they were set for: an endpoint id that already has
- *   a key can't move to a different URL (or come back with one after being
- *   removed). Remove its keys first, or use a new id.
+ * - Every URL on the route must resolve, on both A and AAAA, to public
+ *   addresses only, checked on each save (every request checks again at
+ *   connect time).
+ * - Keys stay with the URL they were set for. This save-time refusal is for
+ *   the admin's benefit; the guarantee is the chat Lambda's check on every
+ *   call (keys are stored bound to their URL, see wrapBoundSecret).
  */
 async function checkNewEndpointUrls(endpoints: ModelEndpoint[], currentEndpoints: ModelEndpoint[]): Promise<string[]> {
   const errors: string[] = [];
-  const urlInUse = new Set(currentEndpoints.filter((e) => e.type === 'openai-compatible' && e.baseUrl).map((e) => e.baseUrl as string));
   const currentUrlById = new Map<string, string>();
   for (const endpoint of currentEndpoints) {
     if (endpoint.type === 'openai-compatible' && endpoint.baseUrl) currentUrlById.set(endpoint.id, endpoint.baseUrl);
@@ -556,8 +556,8 @@ async function checkNewEndpointUrls(endpoints: ModelEndpoint[], currentEndpoints
     }
   }
 
-  const fresh = [...new Set(endpoints.filter((e) => e.type === 'openai-compatible' && e.baseUrl && !urlInUse.has(e.baseUrl)).map((e) => e.baseUrl as string))];
-  for (const url of fresh) {
+  const urls = [...new Set(urlEndpoints.map((e) => e.baseUrl as string))];
+  for (const url of urls) {
     const check = checkEndpointUrl(url);
     if (!check.ok) {
       errors.push(check.message);
@@ -615,15 +615,17 @@ async function setSecret(args: Record<string, unknown>, actor: Actor) {
 
   // Never echo the value in an error, log or response.
   const value = typeof args.value === 'string' ? args.value.trim() : '';
-  if (value.length < 8 || value.length > 4096 || !SECRET_VALUE_PATTERN.test(value)) {
-    throw new AdminError('The value must be 8 to 4096 printable characters with no spaces');
+  if (value.length < 8 || value.length > 3000 || !SECRET_VALUE_PATTERN.test(value)) {
+    throw new AdminError('The value must be 8 to 3000 printable characters with no spaces');
   }
+  if (!endpoint.baseUrl) throw new AdminError('Keys can be set only for an OpenAI-compatible endpoint with a URL');
 
   const last4 = value.length >= 16 ? value.slice(-4) : null;
   const name = secretParameterName(secretPrefix(), endpointId, kind);
   const setAt = await auditedSecretChange(actor, endpointId, kind, 'set_secret', () =>
     // The URL binds the key to this endpoint's URL (see checkNewEndpointUrls).
-    store().putSecret(name, value, JSON.stringify({ last4, setAt: nowIso(), setBy: actor.sub, url: endpoint.baseUrl })),
+    // Stored with the URL it is for, in one value: the chat Lambda sends it only there.
+    store().putSecret(name, wrapBoundSecret(endpoint.baseUrl!, value), JSON.stringify({ last4, setAt: nowIso(), setBy: actor.sub, url: endpoint.baseUrl })),
   );
   console.info('Model endpoint key set', { endpointId, kind, actorSub: actor.sub });
   return { endpointId, kind, set: true, last4, setAt };

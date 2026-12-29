@@ -501,6 +501,9 @@ const TEST_ERROR_TEXT: Record<string, string> = {
   http_error: "answered with an error status",
   invalid_json: "answered, but not with JSON",
   missing_key: "no key is set",
+  key_url_mismatch: "the key was set for a different URL; set it again",
+  settings_read_error: "the saved settings couldn't be read",
+  settings_invalid: "the saved settings are invalid",
   key_read_error: "the key couldn't be read",
   not_on_route: "save the route first",
   not_applicable: "only OpenAI-compatible endpoints can be tested",
@@ -517,16 +520,16 @@ const TEST_ERROR_TEXT: Record<string, string> = {
 /** Sends one small request; shows only the status class and an error type. */
 function TestButton(props: { route: string; endpointId: string; enabled: boolean }) {
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ statusClass: string | null; errorType: string; latencyMs: number } | null>(null);
+  const [result, setResult] = useState<{ statusClass: string | null; errorType: string } | null>(null);
   const run = async () => {
     setBusy(true);
     setResult(null);
     try {
       const response = await client.mutations.adminTestModelEndpoint({ route: props.route, endpointId: props.endpointId });
       const parsed = response.data ? JSON.parse(response.data) : null;
-      setResult(parsed && typeof parsed.errorType === "string" ? parsed : { statusClass: null, errorType: "connection_error", latencyMs: 0 });
+      setResult(parsed && typeof parsed.errorType === "string" ? parsed : { statusClass: null, errorType: "connection_error" });
     } catch {
-      setResult({ statusClass: null, errorType: "connection_error", latencyMs: 0 });
+      setResult({ statusClass: null, errorType: "connection_error" });
     } finally {
       setBusy(false);
     }
@@ -540,7 +543,6 @@ function TestButton(props: { route: string; endpointId: string; enabled: boolean
         <span className={result.errorType === "ok" ? "text-success" : "text-error"}>
           {result.statusClass ? `${result.statusClass}: ` : ""}
           {TEST_ERROR_TEXT[result.errorType] ?? result.errorType}
-          {result.latencyMs ? ` (${result.latencyMs} ms)` : ""}
         </span>
       )}
     </div>

@@ -120,3 +120,26 @@ export async function resolveLumoApiKey(): Promise<string> {
   }
   return inFlightResolution;
 }
+
+/**
+ * For the admin test button: read the Amplify secret from SSM now, ignoring
+ * the value cached in process.env, and throw if SSM can't be read (so the
+ * test reports a key read error instead of "missing key").
+ */
+export async function readLumoApiKeyFresh(): Promise<string> {
+  if (ssmSecretReaderForTests) return normalizeLumoApiKey(await ssmSecretReaderForTests('LUMO_API_KEY'));
+  const entry = parseAmplifySsmEnvConfig().LUMO_API_KEY;
+  const paths = [entry?.path, entry?.sharedPath]
+    .map((path) => String(path || '').trim())
+    .filter((path, index, allPaths) => path && allPaths.indexOf(path) === index);
+  if (paths.length === 0) return normalizeLumoApiKey(process.env.LUMO_API_KEY);
+
+  const { SSMClient, GetParametersCommand } = await import('@aws-sdk/client-ssm');
+  const client = new SSMClient({});
+  for (const path of paths) {
+    const response = await client.send(new GetParametersCommand({ Names: [path], WithDecryption: true }));
+    const value = normalizeLumoApiKey(response.Parameters?.find((p) => p.Name === path)?.Value);
+    if (value) return value;
+  }
+  return '';
+}

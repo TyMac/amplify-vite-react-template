@@ -13,6 +13,11 @@
  */
 import assert from "node:assert/strict";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
+import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { lookup as realLookup } from "node:dns";
 import {
@@ -118,6 +123,21 @@ async function main() {
     );
   let looked = await lookupOnce({ all: true });
   assert.equal(looked.error, null, "public answer passes");
+  assert.deepEqual(looked.address, [{ address: "104.18.2.115", family: 4 }], "all:true gets an address list");
+  const single = await new Promise<unknown[]>((resolve) => safe("rebind.example", {}, (...args) => resolve(args)));
+  assert.deepEqual(single, [null, "104.18.2.115", 4], "without all: (null, address, family)");
+  const asNumber = await new Promise<unknown[]>((resolve) => safe("rebind.example", 4 as never, (...args) => resolve(args)));
+  assert.deepEqual(asNumber, [null, "104.18.2.115", 4], "family passed as a number");
+  const familiesAsked: unknown[] = [];
+  const recordingSafe = createSafeLookup(((host: string, opts: { family?: number }, cb: never) => {
+    familiesAsked.push(opts.family);
+    (fakeLookup as never as (h: string, o: unknown, c: never) => void)(host, opts, cb);
+  }) as never);
+  await new Promise((resolve) => recordingSafe("rebind.example", { family: "IPv6" as never, all: true }, resolve as never));
+  assert.deepEqual(familiesAsked, [6], "the family option reaches the resolver");
+  answer = ["104.18.2.115", "fd00:ec2::254"];
+  assert.equal((await lookupOnce({ all: true })).error?.code, "EBLOCKEDADDRESS", "public A with a private AAAA is refused");
+  answer = ["104.18.2.115"];
   answer = ["127.0.0.1"]; // the record changes after the URL was saved
   looked = await lookupOnce({ all: true });
   assert.equal(looked.error?.code, "EBLOCKEDADDRESS", "rebind to loopback refused");
@@ -154,6 +174,61 @@ async function main() {
     () => safePostJson("https://169.254.169.254/latest/meta-data", { headers: {}, body: "{}", timeoutMs: 1000, maxBytes: 100 }),
     (error: unknown) => error instanceof EndpointSafetyError && error.errorType === "blocked_address",
   );
+
+  /* ---------- production HTTPS transport, end to end ---------- */
+  // A self-signed certificate made for this run (no key is kept). The safe
+  // lookup is real except that it allows 127.0.0.1, so the request can reach
+  // the local server; everything else (node:https, the lookup's callback
+  // shape under autoSelectFamily, TLS checks, response handling) is production code.
+  const certDir = mkdtempSync(join(tmpdir(), "endpoint-safety-"));
+  try {
+    execFileSync("openssl", [
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=model.test",
+      "-addext", "subjectAltName=DNS:model.test",
+      "-keyout", join(certDir, "key.pem"), "-out", join(certDir, "cert.pem"),
+    ], { stdio: "ignore" });
+    const cert = readFileSync(join(certDir, "cert.pem"));
+    const tlsServer = createHttpsServer({ key: readFileSync(join(certDir, "key.pem")), cert }, (req, res) => {
+      if (req.url === "/redirect") {
+        res.writeHead(301, { Location: "https://169.254.169.254/" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"choices":[{"message":{"content":"ok"}}]}');
+    });
+    await new Promise<void>((resolve) => tlsServer.listen(0, "127.0.0.1", resolve));
+    const tlsPort = (tlsServer.address() as AddressInfo).port;
+    const toLoopback = (_h: string, _o: unknown, cb: (e: null, a: Array<{ address: string; family: number }>) => void) =>
+      cb(null, [{ address: "127.0.0.1", family: 4 }]);
+    const allowLoopbackForTest = (address: string) => address !== "127.0.0.1" && isBlockedAddress(address);
+    const trustTestCert = ((options: object, callback: never) => httpsRequest({ ...options, ca: cert }, callback)) as never;
+    const prodTransport = createHttpsTransport(createSafeLookup(toLoopback as never, allowLoopbackForTest), trustTestCert);
+    const okHttps = await prodTransport(new URL(`https://model.test:${tlsPort}/v1/chat/completions`), {
+      headers: { "Content-Type": "application/json" }, body: "{}", timeoutMs: 3000, maxBytes: 64 * 1024,
+    });
+    assert.equal(okHttps.status, 200, "production HTTPS transport completes a request");
+    assert.match(okHttps.text, /"ok"/);
+    await assert.rejects(
+      () => prodTransport(new URL(`https://model.test:${tlsPort}/redirect`), { headers: {}, body: "{}", timeoutMs: 3000, maxBytes: 1000 }),
+      (error: unknown) => error instanceof EndpointSafetyError && error.errorType === "redirect",
+    );
+    // Same server, certificate not trusted: a TLS failure, not a success.
+    const untrusted = createHttpsTransport(createSafeLookup(toLoopback as never, allowLoopbackForTest));
+    await assert.rejects(
+      () => untrusted(new URL(`https://model.test:${tlsPort}/v1`), { headers: {}, body: "{}", timeoutMs: 3000, maxBytes: 1000 }),
+      (error: unknown) => error instanceof EndpointSafetyError && error.errorType === "tls_error",
+    );
+    // And with the real address check, loopback is refused before connecting.
+    const strict = createHttpsTransport(createSafeLookup(toLoopback as never), trustTestCert);
+    await assert.rejects(
+      () => strict(new URL(`https://model.test:${tlsPort}/v1`), { headers: {}, body: "{}", timeoutMs: 3000, maxBytes: 1000 }),
+      (error: unknown) => error instanceof EndpointSafetyError && error.errorType === "blocked_address",
+    );
+    tlsServer.close();
+  } finally {
+    rmSync(certDir, { recursive: true, force: true });
+  }
 
   /* ---------- redirects, size cap and timeout over real sockets ---------- */
   // These use plain HTTP on 127.0.0.1 with a permissive lookup, to exercise

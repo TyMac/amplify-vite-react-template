@@ -57,6 +57,7 @@ installFetchTransport((url) => transportCalls.push(url));
 /* Fake DNS for save-time checks: no real lookups in tests. */
 const dnsRecords: Record<string, { v4?: string[]; v6?: string[] }> = {
   "openrouter.ai": { v4: ["104.18.2.115"], v6: ["2606:4700::6812:273"] },
+  "lumo-api.proton.me": { v4: ["185.70.42.37"] },
   "llm.example.org": { v4: ["104.21.40.1"] },
   "internal.example.org": { v4: ["10.0.12.7"] },
   "rebind.example.org": { v4: ["104.21.40.2"] },
@@ -432,7 +433,7 @@ async function main() {
   assert.ok(!setResult.includes(SECRET.slice(0, -4)), "response has at most the last four characters");
   assert.equal(JSON.parse(setResult).last4, "WXYZ");
   const paramName = "/barizta/model-endpoints/test/lumo/api-key";
-  assert.equal(ssm.get(paramName)?.value, SECRET);
+  assert.equal(JSON.parse(ssm.get(paramName)!.value).value, SECRET, "the key is stored in SSM, bound to Lumo's URL");
   assert.ok(!ssm.get(paramName)!.description.includes(SECRET.slice(0, -4)));
   assert.ok(!JSON.stringify([...table.values()]).includes(SECRET.slice(0, 8)), "no key in the settings table");
   assert.ok(!JSON.stringify(audit).includes(SECRET.slice(0, 8)), "no key in the audit log");
@@ -605,12 +606,30 @@ async function main() {
     /Someone else changed this route/,
   );
 
-  /* ===== A2-1. Saving a new URL checks its A and AAAA records ===== */
+  /* ===== A2-1. Saving checks every URL's A and AAAA records ===== */
+  const routeReads: Array<{ route: string; consistent?: boolean }> = [];
+  let ssmReadError: Error | null = null;
   router.setModelRouterDepsForTests({
     now: () => clock,
-    getRouteItem: async (_t, route) => table.get(route) ?? null,
-    getSecrets: async (names) => Object.fromEntries(names.filter((n) => ssm.has(n)).map((n) => [n, ssm.get(n)!.value])),
+    getRouteItem: async (_t, route, options) => {
+      routeReads.push({ route, consistent: options?.consistent });
+      if (tableReadError) throw tableReadError;
+      return table.get(route) ?? null;
+    },
+    getSecrets: async (names) => {
+      if (ssmReadError) throw ssmReadError;
+      return Object.fromEntries(names.filter((n) => ssm.has(n)).map((n) => [n, ssm.get(n)!.value]));
+    },
   });
+  // A URL already in use is re-resolved on every save: Lumo turning private is refused.
+  dnsRecords["lumo-api.proton.me"] = { v4: ["10.9.9.9"] };
+  const signedInNow = JSON.parse(await admin.handler(adminEvent("adminGetModelRouting"))).routes.find((r: any) => r.route === "signedInChat");
+  await assert.rejects(
+    () => admin.handler(adminEvent("adminSaveModelRoute", { route: "signedInChat", endpoints: JSON.stringify(signedInNow.endpoints), expectedVersion: signedInNow.version })),
+    /lumo-api\.proton\.me: .*private, local or reserved/,
+    "an existing URL that now resolves privately is refused on save",
+  );
+  dnsRecords["lumo-api.proton.me"] = { v4: ["185.70.42.37"] };
   const routingNow = JSON.parse(await admin.handler(adminEvent("adminGetModelRouting")));
   const visionNow = routingNow.routes.find((r: any) => r.route === "vision");
   let visionVersion = visionNow.version;
@@ -633,6 +652,7 @@ async function main() {
   await admin.handler(adminEvent("adminSetEndpointSecret", { endpointId: "openrouter", kind: "api-key", value: SECRET }));
   const orParam = `${process.env.MODEL_ENDPOINT_SECRET_PREFIX}/openrouter/api-key`;
   assert.equal(JSON.parse(ssm.get(orParam)!.description).url, "https://openrouter.ai/api/v1/chat/completions", "key records its URL");
+  assert.deepEqual(JSON.parse(ssm.get(orParam)!.value), { v: 1, url: "https://openrouter.ai/api/v1/chat/completions", value: SECRET }, "key and URL stored together");
   await assert.rejects(
     () => saveVision([custom("openrouter", "https://llm.example.org/v1/chat/completions"), { ...gemini, timeoutMs: 20000 }]),
     /has keys set for a different URL/,
@@ -660,7 +680,8 @@ async function main() {
   assert.deepEqual([tested.statusClass, tested.errorType], ["2xx", "ok"]);
   assert.equal(fetchCalls.at(-1)!.body.max_tokens, 1, "one small request");
   assert.equal(fetchCalls.at(-1)!.headers.authorization, `Bearer ${SECRET}`, "uses the stored key");
-  assert.deepEqual(Object.keys(tested).sort(), ["endpointId", "errorType", "latencyMs", "route", "statusClass"], "returns no body or headers");
+  assert.deepEqual(Object.keys(tested).sort(), ["errorType", "statusClass"], "returns only a status class and an error type");
+  assert.ok(routeReads.at(-1)!.consistent, "the test reads settings with a consistent read");
 
   fetchImpl = async () => json(401, { error: { message: `bad key ${SECRET}`, echo: "Authorization: Bearer x" } });
   tested = await runTest("openrouter");
@@ -686,6 +707,70 @@ async function main() {
   await assert.rejects(() => chatHandler(testEvent("openrouter", adminWithoutClaim)), /Unauthorized/, "admin without the claim refused");
   await assert.rejects(() => chatHandler({ ...testEvent("openrouter"), identity: guestIdentity }), /Unauthorized/, "guest refused");
   assert.ok(!logLines.join("\n").includes(SECRET.slice(0, 8)), "no log line has the key");
+
+  /* ===== A2-4. A key is sent only to the URL it was set for, on every call ===== */
+  await admin.handler(adminEvent("adminSetEndpointSecret", { endpointId: "openrouter", kind: "api-key", value: SECRET }));
+  fetchImpl = async () => json(200, { choices: [{ message: { content: "OpenRouter reply" } }] });
+  // Warm both caches with the right URL.
+  const imageEvent = { info: { fieldName: "geminiVision" }, identity: guestIdentity, arguments: { imageBase64: "aGVsbG8=", mimeType: "image/png", prompt: "What is this?" } };
+  clock += 61_000;
+  await chatHandler(imageEvent);
+  // The route moves to another URL behind the admin's save check (a race, or
+  // a row written another way), while the key stays cached for URL A.
+  table.set("vision", {
+    endpoints: JSON.stringify([custom("openrouter", "https://llm.example.org/v1/chat/completions"), { ...gemini, timeoutMs: 20000 }]),
+    version: (table.get("vision")?.version ?? 0) + 1,
+  });
+  router.setModelRouterDepsForTests({
+    now: () => clock,
+    getRouteItem: async (_t, route) => table.get(route) ?? null,
+    getSecrets: async (names) => Object.fromEntries(names.filter((n) => ssm.has(n)).map((n) => [n, ssm.get(n)!.value])),
+  });
+  fetchCalls.length = 0;
+  const moved = JSON.parse(await chatHandler(imageEvent));
+  assert.equal(fetchCalls.filter((c) => c.url.includes("llm.example.org")).length, 0, "no request with the key to the new URL");
+  assert.match(String(moved.fallbackReason), /openrouter_key_url_mismatch/);
+  assert.equal((await runTest("openrouter")).errorType, "key_url_mismatch");
+  // Cache-level check: a cached envelope for URL A is not used for URL B.
+  const cachedA = await router.resolveEndpointSecrets(custom("openrouter", "https://openrouter.ai/api/v1/chat/completions") as any);
+  assert.equal(cachedA.apiKey, SECRET);
+  const cachedB = await router.resolveEndpointSecrets(custom("openrouter", "https://llm.example.org/v1/chat/completions") as any);
+  assert.deepEqual([cachedB.apiKey, cachedB.bindingMismatch], ["", true]);
+  // A plain value (written before A2) is never sent.
+  ssm.set(orParam, { value: SECRET, description: "{}" });
+  const plain = await router.resolveEndpointSecrets(custom("openrouter", "https://openrouter.ai/api/v1/chat/completions") as any, { fresh: true });
+  assert.deepEqual([plain.apiKey, plain.bindingMismatch], ["", true]);
+  // The legacy Amplify secret goes only to the seeded Lumo URL.
+  const legacyElsewhere = await router.resolveEndpointSecrets({ ...custom("lumo", "https://llm.example.org/v1/chat/completions"), legacySecret: "LUMO_API_KEY" } as any);
+  assert.equal(legacyElsewhere.apiKey, "");
+  const legacyHome = await router.resolveEndpointSecrets({ ...custom("lumo", LUMO_URL), legacySecret: "LUMO_API_KEY" } as any);
+  assert.equal(legacyHome.apiKey, "legacy-lumo-key-0000");
+  ssm.delete(orParam);
+
+  /* ===== A2-5. The test button reports read errors instead of guessing ===== */
+  router.setModelRouterDepsForTests({
+    now: () => clock,
+    getRouteItem: async (_t, route) => {
+      if (tableReadError) throw tableReadError;
+      return table.get(route) ?? null;
+    },
+    getSecrets: async (names) => {
+      if (ssmReadError) throw ssmReadError;
+      return Object.fromEntries(names.filter((n) => ssm.has(n)).map((n) => [n, ssm.get(n)!.value]));
+    },
+  });
+  tableReadError = new Error("ProvisionedThroughputExceededException");
+  assert.equal((await runTest("openrouter")).errorType, "settings_read_error", "no silent fallback to the seed");
+  tableReadError = null;
+  table.set("vision", { endpoints: "not json", version: (table.get("vision")?.version ?? 0) + 1 });
+  assert.equal((await runTest("openrouter")).errorType, "settings_invalid");
+  table.set("vision", {
+    endpoints: JSON.stringify([custom("openrouter", "https://openrouter.ai/api/v1/chat/completions"), { ...gemini, timeoutMs: 20000 }]),
+    version: (table.get("vision")?.version ?? 0) + 1,
+  });
+  ssmReadError = new Error("ThrottlingException");
+  assert.equal((await runTest("openrouter")).errorType, "key_read_error", "an SSM failure is not reported as a missing key");
+  ssmReadError = null;
 
   console.info = console.log;
   process.stdout.write("model routing checks passed\n");
