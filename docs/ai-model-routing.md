@@ -61,12 +61,29 @@ How it works:
 - **Timeouts:** the enabled timeouts on a route must add up to under 30 s (AppSync's limit); a save that exceeds it is refused. Each endpoint's deadline is the running sum of the timeouts so far, so time an earlier endpoint didn't use carries forward (a fast Lumo failure still leaves Gemma 4 most of the budget). Time already spent on the request (quota check, RAG, capped at 5 s) comes off the end, so the whole request stays within 29 s.
 - **Keys:** SSM `SecureString` parameters (standard tier) under `/barizta/model-endpoints/<settings table name>/<endpoint id>/<api-key | cf-access-client-id | cf-access-client-secret>`. The admin Lambda can write and delete them but not read them; the chat Lambda can read them but not write them. The portal shows only "set" and the last four characters. The seeded `lumo` endpoint falls back to the Amplify secret `LUMO_API_KEY` until an admin sets a key.
 - **Routing:** `amplify/function/gemini-api/modelRouter.ts` caches settings and keys for about a minute, skips disabled endpoints, and fails over on timeout, error, empty answer or missing key (`<id>_missing_key`; the request is never sent). `providerUsed` is the endpoint id; `fallbackReason` lists each failure, for example `lumo_error:503`. Redirects are not followed.
-- **Endpoint types:** `openai-compatible` (URL and key: Proton Lumo, OpenRouter, a self-hosted model behind Cloudflare Access), `vertex-openai` (Gemma 4 MaaS through Vertex, workload identity) and `vertex-gemini`. Until story A2 (endpoint safety) is done, an `openai-compatible` URL can only be one already in the seed, and the test button stays off.
+- **Endpoint types:** `openai-compatible` (URL and key: Proton Lumo, OpenRouter, a self-hosted model behind Cloudflare Access), `vertex-openai` (Gemma 4 MaaS through Vertex, workload identity) and `vertex-gemini`. Admins may enter any public HTTPS URL for an `openai-compatible` endpoint; see "Endpoint safety (story A2)" below. Its test button sends one small request.
 - **Audit:** every save is written in the same transaction as the settings (which also checks that no other route changed since the save read them); key changes and removals are recorded before SSM is touched, with a `*_failed` record if SSM then fails. All of it is written to the `ModelRoutingAudit` table (who, when, route, old and new order; never key material). Only admins can read it, through the portal.
 - **Access:** the AppSync operations use `allow.groups(["admin"])`, and `amplify/function/model-admin/handler.ts` checks the `cognito:groups` claim and the user pool again.
 - **Tests:** `scripts/test-model-routing.ts` (also run in the Amplify backend build before deploy).
 
 The `CHAT_MODEL_PROVIDER`, `AUTHENTICATED_CHAT_PROVIDER`, `LUMO_*`, `GEMMA4_*` and `GEMINI_*_MODEL` values below now only seed the defaults. The old `OPENAI_COMPAT_*` settings were dormant and are no longer read: add such an endpoint in the portal instead.
+
+
+## Endpoint safety (story A2)
+
+Admin-entered URLs must not reach the backend's network or the cloud metadata service. `amplify/function/shared/endpointSafety.ts` holds the rules; `scripts/test-endpoint-safety.ts` tests them with real sockets.
+
+- **URL rules (save and request):** HTTPS on port 443, no user info, no fragment, at most 500 characters. The host can't be a private, loopback, link-local, CGNAT, multicast, documentation or other reserved address, including IPv6 forms (`::1`, `fc00::/7` with the `fd00:ec2::254` metadata address, `fe80::/10`, IPv4-mapped, NAT64, 6to4, Teredo), nor a local-only name (`localhost`, `*.local`, `*.internal`, single labels). Odd IPv4 spellings such as `2852039166` or `0251.0376.0251.0376` are normalised by the URL parser first and refused.
+- **Save-time DNS:** a URL not already on a route must resolve, querying A and AAAA separately, to public addresses only. Seeded and already-saved URLs aren't re-resolved on every save.
+- **Request-time DNS:** every OpenAI-compatible call (chat, vision, extraction, and the test button) goes through `node:https` with a lookup that fails if any answer is non-public. The socket connects only to an address that lookup returned, so a DNS rebind after saving fails with `<id>_error:blocked_address` and no connection is made.
+- **Redirects and size:** a 3xx response is a failure (`<id>_error:redirect`); `Location` is never followed. Chat responses are capped at 2 MB (`<id>_error:response_too_large`).
+- **Keys stay with their URL:** setting a key records the endpoint's URL in the parameter's description. A save that gives a keyed endpoint id a different URL (including removing it and adding it back with another URL) is refused; remove its keys first or use a new id. The legacy Lumo secret applies only while the endpoint keeps the seeded Lumo URL.
+- **On-prem models:** use their public Cloudflare tunnel hostname (with Cloudflare Access headers if the tunnel is protected), never a private IP.
+- **Vertex AI and Gemini** use workload identity and fixed Google URLs; they don't go through this path and can't be given a URL.
+
+### Test button
+
+`adminTestModelEndpoint(route, endpointId)` (admin group only; the chat Lambda checks the group claim again) sends one request with `max_tokens: 1` to a **saved** OpenAI-compatible endpoint, using its stored keys (read fresh, not from the one-minute cache). It runs in the chat Lambda because only that role can read keys. It returns only `statusClass` (`2xx`, `4xx`, ...), `errorType` (`ok`, `http_error`, `invalid_json`, `missing_key`, `blocked_address`, `dns_error`, `timeout`, `redirect`, `response_too_large`, `tls_error`, `connection_error`, `not_applicable`, `not_on_route`) and `latencyMs`: never the body, headers, URL or key. Its timeout is the endpoint's timeout capped at 10 s, and its response cap is 64 KB.
 
 ## Important environment variables
 
@@ -76,7 +93,7 @@ Configured in `amplify/function/gemini-api/resource.ts` and `amplify/function/sh
 | --- | --- |
 | `CHAT_MODEL_PROVIDER` | Seed only. `gemma4` seeds guest chat as Gemma 4 then Gemini; anything else seeds Gemini only. |
 | `AUTHENTICATED_CHAT_PROVIDER` | Seed only. `lumo` puts Proton Lumo first on signed-in chat. |
-| `LUMO_CHAT_URL` | Seed only. Proton Lumo chat URL. Also the only `openai-compatible` URL admins may use until story A2. |
+| `LUMO_CHAT_URL` | Seed only. Proton Lumo chat URL. |
 | `LUMO_CHAT_MODEL` | Seed only. Currently `apertus-15` (Apertus 1.5). |
 | `LUMO_CHAT_TIMEOUT_MS` | Seed only. Lumo's timeout on signed-in chat, currently 24000 ms (clamped to 1000 to 24000). |
 | `LUMO_API_KEY` | Amplify secret. The seeded `lumo` endpoint uses it until an admin sets a key in the portal. The handler resolves it from Amplify's SSM path at runtime and never sends the placeholder `<value will be resolved during runtime>`. Never commit or log this value. |
@@ -117,7 +134,7 @@ Timing: AppSync stops at 30 s and the Lambda timeout is 60 s. The 24 s Lumo time
 ## Endpoint payloads
 
 - **`vertex-openai`** (Gemma 4 MaaS): POST to `https://aiplatform.googleapis.com/v1/projects/${GCP_PROJECT_ID}/locations/${VERTEX_OPENAI_LOCATION}/endpoints/openapi/chat/completions` with workload identity. Chat sends `model`, `stream: false`, `max_tokens`, `messages`, `temperature: 0.7`, `top_p: 0.95`, `chat_template_kwargs: { enable_thinking: false }` and `reasoning: { effort: "none" }`.
-- **`openai-compatible`** (Proton Lumo, and other URLs after A2): POST to the endpoint's URL with `Authorization: Bearer <key from SSM>` (plus `CF-Access-Client-Id` / `CF-Access-Client-Secret` when the endpoint is behind Cloudflare Access). The body is only `model`, `messages` and `max_tokens`, because third-party endpoints may reject Gemma-only fields. Redirects are not followed.
+- **`openai-compatible`** (Proton Lumo, OpenRouter, an on-prem model by its Cloudflare tunnel hostname): POST through the endpoint safety transport to the endpoint's URL with `Authorization: Bearer <key from SSM>` (plus `CF-Access-Client-Id` / `CF-Access-Client-Secret` when the endpoint is behind Cloudflare Access). The body is only `model`, `messages` and `max_tokens`, because third-party endpoints may reject Gemma-only fields. Redirects are not followed.
 - **`vertex-gemini`**: `generateContent` on `publishers/google/models/<model>`, trying each `GEMINI_*_FALLBACK_LOCATIONS` location within the endpoint's time.
 
 The chat log line `Chat model selection started` records the route, whether the settings came from the table or the seed, the settings version and the enabled order.
@@ -315,7 +332,7 @@ npm run build
 - Do not lower recipe generation tokens without testing full JSON parsing.
 - Do not move `VERTEX_LOCATION` away from `us-south1` unless the RAG corpus also moves.
 - Do not call Gemma MaaS through the normal Gemini publisher endpoint; Gemma MaaS uses the OpenAI-compatible endpoint.
-- To change the model order, add an endpoint or set a key, use the admin page `/admin/models`, not environment variables. External OpenAI-compatible URLs (OpenRouter, a Cloudflare tunnel) open after story A2. Keys go only into the portal, never into code or env.
+- To change the model order, add an endpoint or set a key, use the admin page `/admin/models`, not environment variables. External OpenAI-compatible URLs (OpenRouter, a Cloudflare tunnel hostname) are added there too. Keys go only into the portal, never into code or env.
 - Store `LUMO_API_KEY` only as an Amplify branch secret. Do not put the key in source, client env, or logs.
 - The Gemini API handler must resolve `LUMO_API_KEY` from Amplify SSM when Lambda still has the placeholder `<value will be resolved during runtime>`. That placeholder is treated as `lumo_missing_key` and is never sent as a Bearer token.
 - If logs show `lumo_timeout`, Lumo was selected for a signed-in caller and the failure was latency, not model selection.

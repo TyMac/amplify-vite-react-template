@@ -53,7 +53,6 @@ interface Routing {
     maxTimeoutMs: number;
     maxEndpointsPerRoute: number;
     customUrlsEnabled: boolean;
-    allowedUrls: string[];
     testButtonEnabled: boolean;
   };
 }
@@ -354,7 +353,7 @@ function AddEndpointForm(props: { limits: Routing["limits"]; existing: Endpoint[
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [modelId, setModelId] = useState("");
-  const [baseUrl, setBaseUrl] = useState(limits.allowedUrls[0] ?? "");
+  const [baseUrl, setBaseUrl] = useState("");
   const [timeoutMs, setTimeoutMs] = useState(5000);
   const [useCloudflareAccess, setUseCloudflareAccess] = useState(false);
 
@@ -413,18 +412,17 @@ function AddEndpointForm(props: { limits: Routing["limits"]; existing: Endpoint[
       {type === "openai-compatible" && (
         <label className="form-control">
           <span className="label-text text-xs">URL</span>
-          {limits.customUrlsEnabled ? (
-            <input className="input input-bordered input-xs" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
-          ) : (
-            <select className="select select-bordered select-xs" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)}>
-              {limits.allowedUrls.map((url) => (
-                <option key={url} value={url}>{url}</option>
-              ))}
-            </select>
-          )}
-          {!limits.customUrlsEnabled && (
-            <span className="text-xs text-base-content/60 mt-1">Custom URLs open once endpoint safety checks are in place.</span>
-          )}
+          <input
+            className="input input-bordered input-xs"
+            value={baseUrl}
+            maxLength={500}
+            placeholder="https://openrouter.ai/api/v1/chat/completions"
+            disabled={!limits.customUrlsEnabled}
+            onChange={(e) => setBaseUrl(e.target.value.trim())}
+          />
+          <span className="text-xs text-base-content/60 mt-1">
+            The full chat completions URL. HTTPS on a public address only; reach on-prem models by their Cloudflare tunnel hostname.
+          </span>
         </label>
       )}
       {type === "openai-compatible" && (
@@ -435,7 +433,13 @@ function AddEndpointForm(props: { limits: Routing["limits"]; existing: Endpoint[
       )}
       <div className="sm:col-span-3 flex gap-2 justify-end">
         <button className="btn btn-xs btn-ghost" onClick={() => setOpen(false)}>Cancel</button>
-        <button className="btn btn-xs btn-primary" disabled={!idValid || !modelId} onClick={add}>Add to route</button>
+        <button
+          className="btn btn-xs btn-primary"
+          disabled={!idValid || !modelId || (type === "openai-compatible" && !/^https:\/\/[^\s/]+\/\S*$/.test(baseUrl))}
+          onClick={add}
+        >
+          Add to route
+        </button>
       </div>
     </div>
   );
@@ -443,14 +447,18 @@ function AddEndpointForm(props: { limits: Routing["limits"]; existing: Endpoint[
 
 function KeysPanel(props: { routing: Routing; onDone: (text: string, ok: boolean) => Promise<void> }) {
   const { routing } = props;
-  const endpoints = useMemo(() => {
+  const { endpoints, routeOf } = useMemo(() => {
     const seen = new Map<string, Endpoint>();
+    const routes = new Map<string, string>();
     for (const route of routing.routes) {
       for (const endpoint of route.endpoints) {
-        if (endpoint.type === "openai-compatible" && !seen.has(endpoint.id)) seen.set(endpoint.id, endpoint);
+        if (endpoint.type === "openai-compatible" && !seen.has(endpoint.id)) {
+          seen.set(endpoint.id, endpoint);
+          routes.set(endpoint.id, route.route);
+        }
       }
     }
-    return [...seen.values()];
+    return { endpoints: [...seen.values()], routeOf: routes };
   }, [routing]);
 
   if (endpoints.length === 0) return null;
@@ -476,17 +484,66 @@ function KeysPanel(props: { routing: Routing; onDone: (text: string, ok: boolean
                 onDone={props.onDone}
               />
             ))}
-            <button
-              className="btn btn-xs mt-2"
-              disabled={!routing.limits.testButtonEnabled}
-              title="The test button turns on once endpoint safety checks are in place."
-            >
-              Test endpoint
-            </button>
+            <TestButton
+              route={routeOf.get(endpoint.id)!}
+              endpointId={endpoint.id}
+              enabled={routing.limits.testButtonEnabled}
+            />
           </div>
         ))}
       </div>
     </section>
+  );
+}
+
+const TEST_ERROR_TEXT: Record<string, string> = {
+  ok: "answered",
+  http_error: "answered with an error status",
+  invalid_json: "answered, but not with JSON",
+  missing_key: "no key is set",
+  key_read_error: "the key couldn't be read",
+  not_on_route: "save the route first",
+  not_applicable: "only OpenAI-compatible endpoints can be tested",
+  invalid_url: "the URL isn't allowed",
+  blocked_address: "the host resolves to a private or reserved address",
+  dns_error: "the host couldn't be looked up",
+  timeout: "no answer within the timeout",
+  redirect: "it redirected (redirects are refused)",
+  response_too_large: "the answer was too large",
+  tls_error: "the HTTPS certificate check failed",
+  connection_error: "the connection failed",
+};
+
+/** Sends one small request; shows only the status class and an error type. */
+function TestButton(props: { route: string; endpointId: string; enabled: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ statusClass: string | null; errorType: string; latencyMs: number } | null>(null);
+  const run = async () => {
+    setBusy(true);
+    setResult(null);
+    try {
+      const response = await client.mutations.adminTestModelEndpoint({ route: props.route, endpointId: props.endpointId });
+      const parsed = response.data ? JSON.parse(response.data) : null;
+      setResult(parsed && typeof parsed.errorType === "string" ? parsed : { statusClass: null, errorType: "connection_error", latencyMs: 0 });
+    } catch {
+      setResult({ statusClass: null, errorType: "connection_error", latencyMs: 0 });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex items-center gap-2 mt-2 text-xs">
+      <button className="btn btn-xs" disabled={!props.enabled || busy} onClick={run}>
+        {busy ? "Testing…" : "Test endpoint"}
+      </button>
+      {result && (
+        <span className={result.errorType === "ok" ? "text-success" : "text-error"}>
+          {result.statusClass ? `${result.statusClass}: ` : ""}
+          {TEST_ERROR_TEXT[result.errorType] ?? result.errorType}
+          {result.latencyMs ? ` (${result.latencyMs} ms)` : ""}
+        </span>
+      )}
+    </div>
   );
 }
 

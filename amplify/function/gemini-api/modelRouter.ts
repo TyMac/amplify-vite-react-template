@@ -12,7 +12,6 @@
  *   carries forward, and the whole route stays under the sum of its timeouts.
  */
 import {
-  allowedEndpointUrls,
   buildSeedRoutes,
   type ModelEndpoint,
   type RouteConfig,
@@ -21,6 +20,7 @@ import {
   secretParameterName,
   validateRouteEndpoints,
 } from '../shared/modelRouting';
+import { EndpointSafetyError, safePostJson, statusClass } from '../shared/endpointSafety';
 import { normalizeLumoApiKey, resolveLumoApiKey } from './lumoApiKey';
 
 declare const process: { env: Record<string, string | undefined> };
@@ -28,6 +28,8 @@ declare const process: { env: Record<string, string | undefined> };
 const ROUTE_CACHE_TTL_MS = 60_000;
 const ROUTE_ERROR_CACHE_TTL_MS = 10_000;
 const SECRET_CACHE_TTL_MS = 60_000;
+/** A chat completion is small; anything bigger is refused, not buffered. */
+export const MAX_ENDPOINT_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MIN_ATTEMPT_MS = 250;
 /**
  * The whole request (quota check, RAG and every model call) must finish inside
@@ -94,11 +96,6 @@ async function defaultGetSecrets(names: string[]): Promise<Record<string, string
   return values;
 }
 
-function customUrlsEnabled(): boolean {
-  // Stays off until story A2 (endpoint safety) adds SSRF checks.
-  return false;
-}
-
 function seedConfig(route: RouteName): RouteConfig {
   return { route, endpoints: buildSeedRoutes(process.env)[route], version: 0, source: 'seed' };
 }
@@ -118,11 +115,7 @@ export async function loadRouteConfig(route: RouteName): Promise<RouteConfig> {
       config = seedConfig(route);
     } else {
       const seed = buildSeedRoutes(process.env)[route];
-      const validation = validateRouteEndpoints(route, JSON.parse(item.endpoints), {
-        allowedUrls: allowedEndpointUrls(process.env),
-        customUrlsEnabled: customUrlsEnabled(),
-        seedEndpoints: seed,
-      });
+      const validation = validateRouteEndpoints(route, JSON.parse(item.endpoints), { seedEndpoints: seed });
       if (validation.ok) {
         config = {
           route,
@@ -241,6 +234,9 @@ export function classifyEndpointFailure(endpointId: string, error: unknown): str
     response?: { status?: number };
   };
   if (failure.name === 'MissingKeyError') return `${endpointId}_missing_key`;
+  if (error instanceof EndpointSafetyError && error.errorType !== 'timeout') {
+    return `${endpointId}_error:${error.errorType}`;
+  }
   const message = String(failure.message || '');
   if (
     failure.name === 'EndpointTimeoutError' ||
@@ -396,33 +392,118 @@ export async function callOpenAICompatibleEndpoint(
     headers['CF-Access-Client-Secret'] = secrets.cfAccessClientSecret;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new EndpointTimeoutError(endpoint.id)), Math.max(0, timeoutMs));
-  let response: Response;
+  // Admin-entered URL: checked again here (HTTPS, port 443, public addresses
+  // only at connect time), redirects refused, response size capped.
+  let response: { status: number; text: string };
   try {
-    response = await fetch(endpoint.baseUrl, {
-      method: 'POST',
+    response = await safePostJson(endpoint.baseUrl, {
       headers,
       body: JSON.stringify(payload),
-      signal: controller.signal,
-      redirect: 'error',
+      timeoutMs,
+      maxBytes: MAX_ENDPOINT_RESPONSE_BYTES,
     });
   } catch (error) {
-    if (controller.signal.aborted) throw new EndpointTimeoutError(endpoint.id);
-    const name = error instanceof Error ? error.name : 'unknown';
-    const safe = new Error(`network_${sanitizeReasonDetail(name)}`);
+    if (error instanceof EndpointSafetyError) {
+      if (error.errorType === 'timeout') throw new EndpointTimeoutError(endpoint.id);
+      throw error;
+    }
+    const safe = new Error('network_error');
     safe.name = 'EndpointNetworkError';
     throw safe;
-  } finally {
-    clearTimeout(timer);
   }
 
-  const text = await response.text();
-  if (!response.ok) throw new EndpointHttpError(response.status);
+  const text = response.text;
+  if (response.status < 200 || response.status >= 300) throw new EndpointHttpError(response.status);
   if (!text) return null;
   try {
     return JSON.parse(text);
   } catch {
     return null;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Test button (story A2)                                              */
+/* ------------------------------------------------------------------ */
+
+export const TEST_MAX_RESPONSE_BYTES = 64 * 1024;
+export const TEST_MAX_TIMEOUT_MS = 10_000;
+
+export type EndpointTestResult = {
+  route: RouteName;
+  endpointId: string;
+  /** "2xx", "4xx" ...; null when no HTTP response arrived. */
+  statusClass: string | null;
+  /** "ok" or one fixed failure type. Never a body, header, URL or key. */
+  errorType: string;
+  latencyMs: number;
+};
+
+/**
+ * Send one small request to a saved OpenAI-compatible endpoint, the same way
+ * chat would (same URL checks, keys and headers), and report only the status
+ * class and an error type. Runs in the chat Lambda because only its role can
+ * read endpoint keys. Vertex AI and Gemini endpoints are not tested here.
+ */
+export async function testModelEndpoint(route: RouteName, endpointId: string): Promise<EndpointTestResult> {
+  routeCache.delete(route); // test what is saved now, not a cached copy
+  const config = await loadRouteConfig(route);
+  const started = now();
+  const result = (statusClassValue: string | null, errorType: string): EndpointTestResult => ({
+    route,
+    endpointId,
+    statusClass: statusClassValue,
+    errorType,
+    latencyMs: Math.max(0, now() - started),
+  });
+
+  const endpoint = config.endpoints.find((entry) => entry.id === endpointId);
+  if (!endpoint) return result(null, 'not_on_route');
+  if (endpoint.type !== 'openai-compatible' || !endpoint.baseUrl) return result(null, 'not_applicable');
+
+  // Test the keys stored now: drop this endpoint's cached values first.
+  for (const name of [...secretCache.keys()]) {
+    if (name.includes(`/${endpoint.id}/`)) secretCache.delete(name);
+  }
+  let secrets: EndpointSecrets;
+  try {
+    secrets = await resolveEndpointSecrets(endpoint);
+  } catch {
+    return result(null, 'key_read_error');
+  }
+  if (!secrets.apiKey || (endpoint.useCloudflareAccess && (!secrets.cfAccessClientId || !secrets.cfAccessClientSecret))) {
+    return result(null, 'missing_key');
+  }
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${secrets.apiKey}`,
+    'Content-Type': 'application/json',
+  };
+  if (endpoint.useCloudflareAccess) {
+    headers['CF-Access-Client-Id'] = secrets.cfAccessClientId;
+    headers['CF-Access-Client-Secret'] = secrets.cfAccessClientSecret;
+  }
+
+  try {
+    const response = await safePostJson(endpoint.baseUrl, {
+      headers,
+      body: JSON.stringify({
+        model: endpoint.modelId,
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+        max_tokens: 1,
+      }),
+      timeoutMs: Math.min(endpoint.timeoutMs, TEST_MAX_TIMEOUT_MS),
+      maxBytes: TEST_MAX_RESPONSE_BYTES,
+    });
+    const cls = statusClass(response.status);
+    if (response.status < 200 || response.status >= 300) return result(cls, 'http_error');
+    try {
+      JSON.parse(response.text);
+    } catch {
+      return result(cls, 'invalid_json');
+    }
+    return result(cls, 'ok');
+  } catch (error) {
+    if (error instanceof EndpointSafetyError) return result(null, error.errorType);
+    return result(null, 'connection_error');
   }
 }

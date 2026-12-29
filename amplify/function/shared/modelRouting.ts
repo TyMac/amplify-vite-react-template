@@ -7,6 +7,8 @@
  * values live in SSM SecureString parameters under MODEL_ENDPOINT_SECRET_PREFIX.
  */
 
+import { checkEndpointUrl } from './endpointSafety';
+
 export const ROUTES = ['signedInChat', 'guestChat', 'vision', 'extraction'] as const;
 export type RouteName = (typeof ROUTES)[number];
 
@@ -150,18 +152,6 @@ export function buildSeedRoutes(env: Env): Record<RouteName, ModelEndpoint[]> {
   return { signedInChat, guestChat, vision, extraction };
 }
 
-/** URLs an admin may save for an openai-compatible endpoint before A2 lands. */
-export function allowedEndpointUrls(env: Env): string[] {
-  const urls = new Set<string>();
-  for (const endpoints of Object.values(buildSeedRoutes(env))) {
-    for (const endpoint of endpoints) {
-      if (endpoint.type === 'openai-compatible' && endpoint.baseUrl) urls.add(endpoint.baseUrl);
-    }
-  }
-  urls.add(String(env.LUMO_CHAT_URL || DEFAULT_LUMO_CHAT_URL).trim() || DEFAULT_LUMO_CHAT_URL);
-  return [...urls];
-}
-
 export function isRouteName(value: unknown): value is RouteName {
   return typeof value === 'string' && (ROUTES as readonly string[]).includes(value);
 }
@@ -174,10 +164,6 @@ export const ENDPOINT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,119}$/;
 
 export interface ValidationOptions {
-  /** URLs allowed for openai-compatible endpoints while custom URLs are off. */
-  allowedUrls: string[];
-  /** Stays false until A2 (endpoint safety) is done. */
-  customUrlsEnabled: boolean;
   /** Seeded endpoints, so a saved seed endpoint keeps its legacy secret. */
   seedEndpoints?: ModelEndpoint[];
 }
@@ -232,18 +218,12 @@ export function validateRouteEndpoints(route: RouteName, input: unknown, options
     if (type === 'openai-compatible') {
       if (!baseUrl) {
         errors.push(`${where}: an OpenAI-compatible endpoint needs a URL`);
-      } else if (!options.customUrlsEnabled && !options.allowedUrls.includes(baseUrl)) {
-        errors.push(`${where}: custom endpoint URLs stay off until endpoint safety checks (story A2) are in place`);
+      } else if (baseUrl.length > 500) {
+        errors.push(`${where}: URL is too long`);
       } else {
-        let parsed: URL | null = null;
-        try {
-          parsed = new URL(baseUrl);
-        } catch {
-          errors.push(`${where}: URL is not valid`);
-        }
-        if (parsed && (parsed.protocol !== 'https:' || parsed.username || parsed.password)) {
-          errors.push(`${where}: URL must be HTTPS with no user info`);
-        }
+        // DNS is checked separately when saving, and again on every request.
+        const check = checkEndpointUrl(baseUrl);
+        if (!check.ok) errors.push(`${where}: ${check.message}`);
       }
     } else {
       if (baseUrl) errors.push(`${where}: Vertex AI endpoints take no URL`);

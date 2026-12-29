@@ -12,8 +12,8 @@
 import { randomUUID } from 'node:crypto';
 import type { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import type { SSMClient } from '@aws-sdk/client-ssm';
+import { checkEndpointUrl, checkHostResolvesPublic, type Resolver } from '../shared/endpointSafety';
 import {
-  allowedEndpointUrls,
   APPSYNC_RESOLVER_TIMEOUT_MS,
   buildSeedRoutes,
   ENDPOINT_ID_PATTERN,
@@ -100,9 +100,12 @@ function errorName(error: unknown): string {
 let storeOverride: AdminStore | null = null;
 let nowOverride: (() => Date) | null = null;
 
-export function setModelAdminDepsForTests(deps: { store?: AdminStore | null; now?: (() => Date) | null }): void {
+let resolverOverride: Resolver | null = null;
+
+export function setModelAdminDepsForTests(deps: { store?: AdminStore | null; now?: (() => Date) | null; resolver?: Resolver | null }): void {
   storeOverride = deps.store ?? null;
   nowOverride = deps.now ?? null;
+  resolverOverride = deps.resolver ?? null;
 }
 
 function nowIso(): string {
@@ -392,13 +395,14 @@ async function currentRoutes() {
   });
 }
 
-function parseSecretDescription(description: string | undefined): { last4?: string; setAt?: string } {
+function parseSecretDescription(description: string | undefined): { last4?: string; setAt?: string; url?: string } {
   if (!description) return {};
   try {
     const parsed = JSON.parse(description);
     const last4 = typeof parsed?.last4 === 'string' && /^[\x21-\x7e]{4}$/.test(parsed.last4) ? parsed.last4 : undefined;
     const setAt = typeof parsed?.setAt === 'string' ? parsed.setAt : undefined;
-    return { last4, setAt };
+    const url = typeof parsed?.url === 'string' ? parsed.url : undefined;
+    return { last4, setAt, url };
   } catch {
     return {};
   }
@@ -442,9 +446,8 @@ async function getRouting() {
       minTimeoutMs: MIN_ENDPOINT_TIMEOUT_MS,
       maxTimeoutMs: MAX_ENDPOINT_TIMEOUT_MS,
       maxEndpointsPerRoute: MAX_ENDPOINTS_PER_ROUTE,
-      customUrlsEnabled: false,
-      allowedUrls: allowedEndpointUrls(process.env),
-      testButtonEnabled: false,
+      customUrlsEnabled: true,
+      testButtonEnabled: true,
     },
   };
 }
@@ -462,11 +465,7 @@ async function saveRoute(args: Record<string, unknown>, actor: Actor) {
     throw new AdminError('endpoints must be JSON');
   }
 
-  const validation = validateRouteEndpoints(route, parsed, {
-    allowedUrls: allowedEndpointUrls(process.env),
-    customUrlsEnabled: false,
-    seedEndpoints: allSeedEndpoints(),
-  });
+  const validation = validateRouteEndpoints(route, parsed, { seedEndpoints: allSeedEndpoints() });
   if (!validation.ok) throw new AdminError(`Settings not saved: ${validation.errors.join('; ')}`);
 
   const routes = await currentRoutes();
@@ -478,6 +477,9 @@ async function saveRoute(args: Record<string, unknown>, actor: Actor) {
   for (const entry of routes) others[entry.route] = entry.endpoints;
   const conflicts = findCrossRouteConflicts(route, validation.endpoints, others);
   if (conflicts.length) throw new AdminError(`Settings not saved: ${conflicts.join('; ')}`);
+
+  const urlErrors = await checkNewEndpointUrls(validation.endpoints, routes.flatMap((entry) => entry.endpoints));
+  if (urlErrors.length) throw new AdminError(`Settings not saved: ${urlErrors.join('; ')}`);
 
   const changedAt = nowIso();
   const item: StoredRoute = {
@@ -517,6 +519,54 @@ async function saveRoute(args: Record<string, unknown>, actor: Actor) {
     order: validation.endpoints.filter((e) => e.enabled).map((e) => e.id),
   });
   return { route, label: ROUTE_LABELS[route], endpoints: validation.endpoints, version: item.version, source: 'table', updatedAt: changedAt, updatedBy: actor.sub };
+}
+
+/**
+ * Story A2 checks for each OpenAI-compatible endpoint in a save:
+ * - A URL that is new (not already on a route, seeded or saved) must resolve,
+ *   on both A and AAAA, to public addresses only. URLs already in use were
+ *   checked when first saved; every request checks again at connect time.
+ * - Keys stay with the URL they were set for: an endpoint id that already has
+ *   a key can't move to a different URL (or come back with one after being
+ *   removed). Remove its keys first, or use a new id.
+ */
+async function checkNewEndpointUrls(endpoints: ModelEndpoint[], currentEndpoints: ModelEndpoint[]): Promise<string[]> {
+  const errors: string[] = [];
+  const urlInUse = new Set(currentEndpoints.filter((e) => e.type === 'openai-compatible' && e.baseUrl).map((e) => e.baseUrl as string));
+  const currentUrlById = new Map<string, string>();
+  for (const endpoint of currentEndpoints) {
+    if (endpoint.type === 'openai-compatible' && endpoint.baseUrl) currentUrlById.set(endpoint.id, endpoint.baseUrl);
+  }
+
+  const urlEndpoints = endpoints.filter((e) => e.type === 'openai-compatible' && e.baseUrl);
+  if (urlEndpoints.length) {
+    const prefix = secretPrefix();
+    const metadata = await store().describeSecrets(prefix);
+    for (const endpoint of urlEndpoints) {
+      const moved = SECRET_KINDS.some((kind) => {
+        const meta = metadata.find((entry) => entry.name === secretParameterName(prefix, endpoint.id, kind));
+        if (!meta) return false;
+        // Keys record the URL they were set for; older keys are bound to the id's current URL.
+        const boundUrl = parseSecretDescription(meta.description).url ?? currentUrlById.get(endpoint.id);
+        return boundUrl !== endpoint.baseUrl;
+      });
+      if (moved) {
+        errors.push(`endpoint "${endpoint.id}" has keys set for a different URL; remove its keys before changing its URL, or add the new URL under a new id`);
+      }
+    }
+  }
+
+  const fresh = [...new Set(endpoints.filter((e) => e.type === 'openai-compatible' && e.baseUrl && !urlInUse.has(e.baseUrl)).map((e) => e.baseUrl as string))];
+  for (const url of fresh) {
+    const check = checkEndpointUrl(url);
+    if (!check.ok) {
+      errors.push(check.message);
+      continue;
+    }
+    const resolved = await checkHostResolvesPublic(check.hostname, resolverOverride ?? undefined);
+    if (!resolved.ok) errors.push(`${check.hostname}: ${resolved.message}`);
+  }
+  return errors;
 }
 
 /**
@@ -561,7 +611,7 @@ async function setSecret(args: Record<string, unknown>, actor: Actor) {
   const endpointId = String(args.endpointId ?? '');
   const kind = args.kind;
   if (!isSecretKind(kind)) throw new AdminError('Unknown key type');
-  await findKeyEndpoint(endpointId);
+  const endpoint = await findKeyEndpoint(endpointId);
 
   // Never echo the value in an error, log or response.
   const value = typeof args.value === 'string' ? args.value.trim() : '';
@@ -572,7 +622,8 @@ async function setSecret(args: Record<string, unknown>, actor: Actor) {
   const last4 = value.length >= 16 ? value.slice(-4) : null;
   const name = secretParameterName(secretPrefix(), endpointId, kind);
   const setAt = await auditedSecretChange(actor, endpointId, kind, 'set_secret', () =>
-    store().putSecret(name, value, JSON.stringify({ last4, setAt: nowIso(), setBy: actor.sub })),
+    // The URL binds the key to this endpoint's URL (see checkNewEndpointUrls).
+    store().putSecret(name, value, JSON.stringify({ last4, setAt: nowIso(), setBy: actor.sub, url: endpoint.baseUrl })),
   );
   console.info('Model endpoint key set', { endpointId, kind, actorSub: actor.sub });
   return { endpointId, kind, set: true, last4, setAt };

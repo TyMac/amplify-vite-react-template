@@ -504,6 +504,19 @@ const schema = a.schema({
     .authorization((allow) => [allow.groups(["admin"])])
     .handler(a.handler.function(modelAdmin)),
 
+  // Test button (story A2): one small request to a saved OpenAI-compatible
+  // endpoint. Runs in the chat Lambda, the only role that can read keys.
+  // Returns only a status class and an error type.
+  adminTestModelEndpoint: a
+    .mutation()
+    .arguments({
+      route: a.string().required(),
+      endpointId: a.string().required(),
+    })
+    .returns(a.string())
+    .authorization((allow) => [allow.groups(["admin"])])
+    .handler(a.handler.function(geminiApi)),
+
   // ============================================
   // COFFEE SHOPS - Nearby specialty shop lookup
   // ============================================

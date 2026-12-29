@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- test fakes */
 /**
- * Story A1 checks: admin-only access, settings validation (including the
+ * Story A1 and A2 checks: admin-only access, settings validation (including the
  * 30-second timeout sum), routing order, fallback on timeout and error,
  * missing-key failover, key redaction, the seeded order and the audit log.
  *
@@ -10,6 +10,7 @@
 import assert from "node:assert/strict";
 import { GoogleAuth } from "google-auth-library";
 import { modelRoutingSeedEnvironment } from "../amplify/function/shared/seedEnvironment.ts";
+import { installFetchTransport } from "./helpers/fetch-transport.ts";
 
 for (const [key, value] of Object.entries(modelRoutingSeedEnvironment)) process.env[key] = value;
 process.env.RAG_ENABLED = "false";
@@ -48,6 +49,32 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   fetchCalls.push({ url: String(input), headers, body: init?.body ? JSON.parse(String(init.body)) : null, redirect: init?.redirect });
   return fetchImpl(String(input), init);
 }) as typeof fetch;
+
+// The router posts through endpointSafety's transport; here it goes to the fetch fake.
+const transportCalls: string[] = [];
+installFetchTransport((url) => transportCalls.push(url));
+
+/* Fake DNS for save-time checks: no real lookups in tests. */
+const dnsRecords: Record<string, { v4?: string[]; v6?: string[] }> = {
+  "openrouter.ai": { v4: ["104.18.2.115"], v6: ["2606:4700::6812:273"] },
+  "llm.example.org": { v4: ["104.21.40.1"] },
+  "internal.example.org": { v4: ["10.0.12.7"] },
+  "rebind.example.org": { v4: ["104.21.40.2"] },
+  "sneaky6.example.org": { v4: ["104.21.40.3"], v6: ["fd00:ec2::254"] },
+};
+const notFound = () => Object.assign(new Error("not found"), { code: "ENOTFOUND" });
+const fakeResolver = {
+  resolve4: async (host: string) => {
+    const r = dnsRecords[host];
+    if (!r) throw notFound();
+    return r.v4 ?? [];
+  },
+  resolve6: async (host: string) => {
+    const r = dnsRecords[host];
+    if (!r) throw notFound();
+    return r.v6 ?? [];
+  },
+};
 
 const vertexCalls: Array<{ url: string; data: any; timeout?: number }> = [];
 let vertexImpl: (url: string, data: any) => Promise<any> = async (url) => {
@@ -166,7 +193,7 @@ async function main() {
   const admin = await import("../amplify/function/model-admin/handler.ts");
   const { handler: chatHandler } = await import("../amplify/function/gemini-api/handler.ts");
 
-  admin.setModelAdminDepsForTests({ store, now: () => new Date(clock) });
+  admin.setModelAdminDepsForTests({ store, now: () => new Date(clock), resolver: fakeResolver });
   router.setModelRouterDepsForTests({
     now: () => clock,
     getRouteItem: async (_table, route) => {
@@ -221,18 +248,14 @@ async function main() {
   assert.equal(seed.signedInChat[1].modelId, "google/gemma-4-26b-a4b-it-maas");
   assert.equal(seed.signedInChat[2].modelId, "gemini-2.5-flash-lite");
   for (const route of routing.ROUTES) {
-    const result = routing.validateRouteEndpoints(route, seed[route], {
-      allowedUrls: routing.allowedEndpointUrls(process.env),
-      customUrlsEnabled: false,
-      seedEndpoints: seed[route],
-    });
+    const result = routing.validateRouteEndpoints(route, seed[route], { seedEndpoints: seed[route] });
     assert.equal(result.ok, true, `seed for ${route} must validate: ${result.errors.join("; ")}`);
     const total = seed[route].reduce((sum, e) => sum + e.timeoutMs, 0);
     assert.ok(total < 30000, `seed timeouts for ${route} add up to ${total}`);
   }
 
   /* ===== 3. Validation ===== */
-  const opts = { allowedUrls: routing.allowedEndpointUrls(process.env), customUrlsEnabled: false };
+  const opts = {};
   const gem = (id: string, timeoutMs: number, extra: Record<string, unknown> = {}) => ({
     id, name: id, type: "vertex-gemini", modelId: "gemini-2.5-flash-lite", timeoutMs, enabled: true, ...extra,
   });
@@ -246,8 +269,24 @@ async function main() {
   assert.equal(routing.validateRouteEndpoints("guestChat", [gem("a", 500)], opts).ok, false, "timeout below minimum");
   assert.equal(routing.validateRouteEndpoints("guestChat", [gem("a", 1000, { baseUrl: "https://x.example" })], opts).ok, false, "Vertex takes no URL");
   const customUrl = routing.validateRouteEndpoints("guestChat", [{ id: "openrouter", name: "OpenRouter", type: "openai-compatible", baseUrl: "https://openrouter.ai/api/v1/chat/completions", modelId: "x/y", timeoutMs: 5000, enabled: true }], opts);
-  assert.equal(customUrl.ok, false);
-  assert.match(customUrl.errors.join(), /stay off until/);
+  assert.equal(customUrl.ok, true, "a public HTTPS URL validates (DNS is checked on save)");
+  const oai = (baseUrl: string) => [{ id: "x", name: "X", type: "openai-compatible", baseUrl, modelId: "m", timeoutMs: 5000, enabled: true }];
+  for (const [url, why] of [
+    ["http://openrouter.ai/api/v1/chat/completions", "plain HTTP"],
+    ["https://user:pw@openrouter.ai/v1/chat/completions", "user info"],
+    ["https://openrouter.ai:8443/v1/chat/completions", "non-443 port"],
+    ["https://10.1.2.3/v1/chat/completions", "RFC 1918 literal"],
+    ["https://169.254.169.254/latest/meta-data", "metadata literal"],
+    ["https://[fd00:ec2::254]/", "IPv6 metadata literal"],
+    ["https://[::ffff:127.0.0.1]/", "IPv4-mapped loopback"],
+    ["https://2130706433/", "decimal loopback"],
+    ["https://0x7f.1/", "hex loopback"],
+    ["https://localhost/v1", "localhost"],
+    ["https://ollama.internal/v1", "internal name"],
+    ["https://intranet/v1", "single-label name"],
+  ] as const) {
+    assert.equal(routing.validateRouteEndpoints("guestChat", oai(url), opts).ok, false, `refused: ${why}`);
+  }
   assert.equal(routing.validateRouteEndpoints("guestChat", [{ id: "lumo", name: "Lumo", type: "openai-compatible", baseUrl: LUMO_URL, modelId: "apertus-15", timeoutMs: 5000, enabled: true }], opts).ok, true, "seeded Lumo URL is allowed");
   assert.equal(routing.validateRouteEndpoints("guestChat", [{ ...gem("a", 1000), legacySecret: "LUMO_API_KEY" }], opts).endpoints[0].legacySecret, undefined, "legacySecret can't be set by an admin");
 
@@ -257,8 +296,8 @@ async function main() {
   assert.equal(initial.routes[0].source, "seed");
   assert.equal(initial.secrets.lumo["api-key"].set, false);
   assert.equal(initial.secrets.lumo["api-key"].legacySecret, "LUMO_API_KEY");
-  assert.equal(initial.limits.testButtonEnabled, false);
-  assert.equal(initial.limits.customUrlsEnabled, false);
+  assert.equal(initial.limits.testButtonEnabled, true);
+  assert.equal(initial.limits.customUrlsEnabled, true);
 
   /* ===== 5. Chat with an empty table uses the seeded order ===== */
   fetchCalls.length = 0;
@@ -266,7 +305,7 @@ async function main() {
   let result = JSON.parse(await chatHandler(chatEvent(true)));
   assert.equal(result.providerUsed, "lumo");
   assert.equal(fetchCalls[0].headers.authorization, "Bearer legacy-lumo-key-0000", "seeded Lumo falls back to the Amplify secret");
-  assert.equal(fetchCalls[0].redirect, "error", "redirects are not followed");
+  assert.equal(transportCalls.at(-1), LUMO_URL, "OpenAI-compatible calls go through the safe transport");
 
   /* ===== 6. Unreadable table falls back to the seed ===== */
   resetRouterCache();
@@ -565,6 +604,88 @@ async function main() {
     () => admin.handler(adminEvent("adminSaveModelRoute", { route: "guestChat", endpoints: JSON.stringify(seed.guestChat), expectedVersion: guestVersion })),
     /Someone else changed this route/,
   );
+
+  /* ===== A2-1. Saving a new URL checks its A and AAAA records ===== */
+  router.setModelRouterDepsForTests({
+    now: () => clock,
+    getRouteItem: async (_t, route) => table.get(route) ?? null,
+    getSecrets: async (names) => Object.fromEntries(names.filter((n) => ssm.has(n)).map((n) => [n, ssm.get(n)!.value])),
+  });
+  const routingNow = JSON.parse(await admin.handler(adminEvent("adminGetModelRouting")));
+  const visionNow = routingNow.routes.find((r: any) => r.route === "vision");
+  let visionVersion = visionNow.version;
+  const gemini = visionNow.endpoints.find((e: any) => e.id === "gemini");
+  const custom = (id: string, url: string) => ({ id, name: id, type: "openai-compatible", baseUrl: url, modelId: "test/model", timeoutMs: 5000, enabled: true });
+  const saveVision = (endpoints: any[]) =>
+    admin.handler(adminEvent("adminSaveModelRoute", { route: "vision", endpoints: JSON.stringify(endpoints), expectedVersion: visionVersion }));
+  for (const [host, why] of [
+    ["internal.example.org", /private, local or reserved/],
+    ["sneaky6.example.org", /private, local or reserved/],
+    ["nowhere.example.org", /look up|no A or AAAA/],
+  ] as const) {
+    await assert.rejects(() => saveVision([custom("onprem", `https://${host}/v1/chat/completions`), { ...gemini, timeoutMs: 20000 }]), why, `save refused: ${host}`);
+  }
+  const savedOpenRouter = JSON.parse(await saveVision([custom("openrouter", "https://openrouter.ai/api/v1/chat/completions"), { ...gemini, timeoutMs: 20000 }]));
+  visionVersion = savedOpenRouter.version;
+  assert.equal(savedOpenRouter.endpoints[0].baseUrl, "https://openrouter.ai/api/v1/chat/completions", "a public URL saves");
+
+  /* ===== A2-2. A key stays with the URL it was set for ===== */
+  await admin.handler(adminEvent("adminSetEndpointSecret", { endpointId: "openrouter", kind: "api-key", value: SECRET }));
+  const orParam = `${process.env.MODEL_ENDPOINT_SECRET_PREFIX}/openrouter/api-key`;
+  assert.equal(JSON.parse(ssm.get(orParam)!.description).url, "https://openrouter.ai/api/v1/chat/completions", "key records its URL");
+  await assert.rejects(
+    () => saveVision([custom("openrouter", "https://llm.example.org/v1/chat/completions"), { ...gemini, timeoutMs: 20000 }]),
+    /has keys set for a different URL/,
+    "a keyed endpoint can't move to a new URL",
+  );
+  // Removed and re-added with the same URL: allowed, the key still matches.
+  visionVersion = JSON.parse(await saveVision([{ ...gemini, timeoutMs: 20000 }])).version;
+  visionVersion = JSON.parse(await saveVision([custom("openrouter", "https://openrouter.ai/api/v1/chat/completions"), { ...gemini, timeoutMs: 20000 }])).version;
+  // Removed, then re-added under the same id with another URL: refused.
+  visionVersion = JSON.parse(await saveVision([{ ...gemini, timeoutMs: 20000 }])).version;
+  await assert.rejects(
+    () => saveVision([custom("openrouter", "https://llm.example.org/v1/chat/completions"), { ...gemini, timeoutMs: 20000 }]),
+    /has keys set for a different URL/,
+  );
+  visionVersion = JSON.parse(await saveVision([custom("openrouter", "https://openrouter.ai/api/v1/chat/completions"), { ...gemini, timeoutMs: 20000 }])).version;
+
+  /* ===== A2-3. The test button ===== */
+  const testEvent = (endpointId: string, claimsOverride?: Record<string, unknown>) => ({
+    ...adminEvent("adminTestModelEndpoint", { route: "vision", endpointId }, claimsOverride),
+  });
+  const runTest = async (endpointId: string) => JSON.parse(await chatHandler(testEvent(endpointId)));
+  fetchCalls.length = 0;
+  fetchImpl = async () => json(200, { choices: [{ message: { content: "O" } }] });
+  let tested = await runTest("openrouter");
+  assert.deepEqual([tested.statusClass, tested.errorType], ["2xx", "ok"]);
+  assert.equal(fetchCalls.at(-1)!.body.max_tokens, 1, "one small request");
+  assert.equal(fetchCalls.at(-1)!.headers.authorization, `Bearer ${SECRET}`, "uses the stored key");
+  assert.deepEqual(Object.keys(tested).sort(), ["endpointId", "errorType", "latencyMs", "route", "statusClass"], "returns no body or headers");
+
+  fetchImpl = async () => json(401, { error: { message: `bad key ${SECRET}`, echo: "Authorization: Bearer x" } });
+  tested = await runTest("openrouter");
+  assert.deepEqual([tested.statusClass, tested.errorType], ["4xx", "http_error"]);
+  assert.ok(!JSON.stringify(tested).includes(SECRET.slice(0, 8)), "the body is never returned");
+
+  fetchImpl = async () => new Response(null, { status: 302, headers: { Location: "https://169.254.169.254/latest/meta-data" } });
+  tested = await runTest("openrouter");
+  assert.equal(tested.errorType, "redirect", "a redirect is a failure");
+  assert.equal(fetchCalls.filter((c) => c.url.includes("169.254")).length, 0, "the redirect is not followed");
+
+  fetchImpl = async () => new Response("x".repeat(70 * 1024), { status: 200 });
+  tested = await runTest("openrouter");
+  assert.equal(tested.errorType, "response_too_large");
+
+  assert.equal((await runTest("gemini")).errorType, "not_applicable", "Vertex/Gemini aren't fetched by URL");
+  assert.equal((await runTest("nope")).errorType, "not_on_route");
+  await admin.handler(adminEvent("adminClearEndpointSecret", { endpointId: "openrouter", kind: "api-key" }));
+  fetchCalls.length = 0;
+  assert.equal((await runTest("openrouter")).errorType, "missing_key");
+  assert.equal(fetchCalls.length, 0, "no request without a key");
+  await assert.rejects(() => chatHandler(testEvent("openrouter", nonAdminClaims)), /Unauthorized/, "non-admin refused");
+  await assert.rejects(() => chatHandler(testEvent("openrouter", adminWithoutClaim)), /Unauthorized/, "admin without the claim refused");
+  await assert.rejects(() => chatHandler({ ...testEvent("openrouter"), identity: guestIdentity }), /Unauthorized/, "guest refused");
+  assert.ok(!logLines.join("\n").includes(SECRET.slice(0, 8)), "no log line has the key");
 
   console.info = console.log;
   process.stdout.write("model routing checks passed\n");
