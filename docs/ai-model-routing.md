@@ -15,7 +15,7 @@ Never consider a backend change complete until the dev build succeeds and has be
 ---
 # Barista AI model routing, fallback, and attribution
 
-Last updated: 2026-12-21
+Last updated: 2026-12-28
 
 This document explains how Barista routes chat/vision requests across Proton Lumo, OpenAI-compatible endpoints, Gemma 4 on Vertex AI, and Gemini, how fallback works, and how the UI shows which model produced each assistant response.
 
@@ -49,6 +49,30 @@ Current AI query entry points:
 - `extractJournalFields`
   - structured extraction from chat/journal context
   - Gemini Flash Lite by default, or OpenAI-compatible route when `EXTRACTION_MODEL_PROVIDER` is set to an OpenAI-compatible provider
+
+## Admin model endpoint settings (story A1)
+
+Admins (Cognito group `admin`) set the model order per route on the web page `/admin/models`. The mobile app has no settings screen.
+
+| Route | Used by | Seeded order (today's behaviour) |
+| --- | --- | --- |
+| `signedInChat` | `gemmaChat`, signed-in callers | `lumo` (24 s), `gemma4` (3.3 s), `gemini` (2.2 s) |
+| `guestChat` | `gemmaChat`, guests and API-key callers | `gemma4` (20 s), `gemini` (9 s) |
+| `vision` | `geminiVision` | `gemma4` (20 s), `gemini` (9 s) |
+| `extraction` | `extractJournalFields` | `gemini` (25 s) |
+
+How it works:
+
+- **Settings:** one row per route in the `ModelRoutingSettings` DynamoDB table: an ordered endpoint list (id, name, type, URL, model ID, timeout, enabled). No key or header value is stored there. An empty, unreadable or invalid row means the seeded order above, built from `amplify/function/shared/seedEnvironment.ts`.
+- **Timeouts:** the enabled timeouts on a route must add up to under 30 s (AppSync's limit); a save that exceeds it is refused. Each endpoint's deadline is the running sum of the timeouts so far, so time an earlier endpoint didn't use carries forward (a fast Lumo failure still leaves Gemma 4 most of the budget).
+- **Keys:** SSM `SecureString` parameters (standard tier) under `/barizta/model-endpoints/<settings table name>/<endpoint id>/<api-key | cf-access-client-id | cf-access-client-secret>`. The admin Lambda can write and delete them but not read them; the chat Lambda can read them but not write them. The portal shows only "set" and the last four characters. The seeded `lumo` endpoint falls back to the Amplify secret `LUMO_API_KEY` until an admin sets a key.
+- **Routing:** `amplify/function/gemini-api/modelRouter.ts` caches settings and keys for about a minute, skips disabled endpoints, and fails over on timeout, error, empty answer or missing key (`<id>_missing_key`; the request is never sent). `providerUsed` is the endpoint id; `fallbackReason` lists each failure, for example `lumo_error:503`. Redirects are not followed.
+- **Endpoint types:** `openai-compatible` (URL and key: Proton Lumo, OpenRouter, a self-hosted model behind Cloudflare Access), `vertex-openai` (Gemma 4 MaaS through Vertex, workload identity) and `vertex-gemini`. Until story A2 (endpoint safety) is done, an `openai-compatible` URL can only be one already in the seed, and the test button stays off.
+- **Audit:** every save, key change and key removal is written to the `ModelRoutingAudit` table (who, when, route, old and new order; never key material). Only admins can read it, through the portal.
+- **Access:** the AppSync operations use `allow.groups(["admin"])`, and `amplify/function/model-admin/handler.ts` checks the `cognito:groups` claim and the user pool again.
+- **Tests:** `scripts/test-model-routing.ts` (also run in the Amplify backend build before deploy).
+
+The `CHAT_MODEL_PROVIDER`, `AUTHENTICATED_CHAT_PROVIDER`, `LUMO_*`, `GEMMA4_*` and `GEMINI_*_MODEL` values below now only seed the defaults. The old `OPENAI_COMPAT_*` settings were dormant and are no longer read: add such an endpoint in the portal instead.
 
 ## Important environment variables
 
