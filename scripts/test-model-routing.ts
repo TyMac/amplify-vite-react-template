@@ -75,15 +75,23 @@ const table = new Map<string, { endpoints: string; version: number; updatedAt?: 
 const audit: any[] = [];
 const ssm = new Map<string, { value: string; description: string }>();
 let tableReadError: Error | null = null;
+let beforeSave: (() => void) | null = null;
+let putSecretError: Error | null = null;
 let tableReads = 0;
 
 const store = {
   async getRoutes() {
     return Object.fromEntries([...table.entries()].map(([k, v]) => [k, { ...v }]));
   },
-  async saveRoute(route: string, item: any, expectedVersion: number, entry: any) {
+  async saveRoute(route: string, item: any, expectedVersion: number, entry: any, others: Array<{ route: string; version: number; exists: boolean }>) {
+    if (beforeSave) {
+      const hook = beforeSave;
+      beforeSave = null;
+      hook();
+    }
     const current = table.get(route);
-    if ((current?.version ?? 0) !== expectedVersion) {
+    const othersChanged = others.some((o) => (o.exists ? table.get(o.route)?.version !== o.version : table.has(o.route)));
+    if ((current?.version ?? 0) !== expectedVersion || othersChanged) {
       const { VersionConflictError } = await import("../amplify/function/model-admin/handler.ts");
       throw new VersionConflictError();
     }
@@ -97,6 +105,7 @@ const store = {
     return { items: [...audit].reverse().slice(0, limit) };
   },
   async putSecret(name: string, value: string, description: string) {
+    if (putSecretError) throw putSecretError;
     ssm.set(name, { value, description });
   },
   async deleteSecret(name: string) {
@@ -455,6 +464,66 @@ async function main() {
   const extraction = JSON.parse(await chatHandler({ info: { fieldName: "extractJournalFields" }, identity: guestIdentity, arguments: { messages: [JSON.stringify({ role: "user", content: "Test coffee" })] } }));
   assert.equal(extraction.success, true);
   assert.equal(extraction.fields.coffeeName, "Test");
+
+  /* ===== 14. Extraction: an empty answer fails over; all empty parses as no fields ===== */
+  vertexImpl = async (url) => {
+    if (url.includes(VERTEX_CHAT_MARKER)) return { data: { choices: [{ message: { content: "" } }] } };
+    return { data: { candidates: [{ content: { parts: [{ text: '{"coffeeName":"From Gemini"}' }] } }], usageMetadata: { totalTokenCount: 3 } } };
+  };
+  await admin.handler(adminEvent("adminSaveModelRoute", {
+    route: "extraction",
+    endpoints: JSON.stringify([{ ...seed.guestChat[0], timeoutMs: 10000 }, { ...seed.extraction[0], timeoutMs: 10000 }]),
+    expectedVersion: 0,
+  }));
+  clock += 61_000;
+  const extractionEvent = { info: { fieldName: "extractJournalFields" }, identity: guestIdentity, arguments: { messages: [JSON.stringify({ role: "user", content: "Test coffee" })] } };
+  let extracted = JSON.parse(await chatHandler(extractionEvent));
+  assert.equal(extracted.fields.coffeeName, "From Gemini", "empty Gemma 4 extraction falls over to Gemini");
+  vertexImpl = async (url) => {
+    if (url.includes(VERTEX_CHAT_MARKER)) return { data: { choices: [{ message: { content: "" } }] } };
+    return { data: { candidates: [{ content: { parts: [{ text: "" }] } }] } };
+  };
+  extracted = JSON.parse(await chatHandler(extractionEvent));
+  assert.equal(extracted.success, true, "all-empty extraction still parses as no fields, as before");
+
+  /* ===== 15. Time spent before routing comes off the route's budget ===== */
+  router.setModelRouterDepsForTests({});
+  const budgets: number[] = [];
+  const budgetOutcome = await router.runRoute(
+    "guestChat",
+    [gem("first", 24000) as any, gem("second", 5000) as any],
+    async (_endpoint, context) => {
+      budgets.push(context.remainingMs());
+      throw new Error("fail");
+    },
+    { elapsedBeforeMs: 27_500 },
+  );
+  assert.equal(budgetOutcome.ok, false);
+  assert.ok(budgets[0] <= 1500, `first endpoint capped by the request budget, got ${budgets[0]}`);
+  assert.equal(budgets.length, 2);
+  assert.ok(budgets[1] <= 1500, "second endpoint also inside the 29 s request budget");
+  resetRouterCache();
+
+  /* ===== 16. Key changes are audited before SSM; a failed change is recorded ===== */
+  const auditBefore = audit.length;
+  putSecretError = new Error("ThrottlingException");
+  await assert.rejects(
+    () => admin.handler(adminEvent("adminSetEndpointSecret", { endpointId: "lumo", kind: "api-key", value: SECRET })),
+    (error: Error) => !error.message.includes(SECRET.slice(0, 8)),
+  );
+  putSecretError = null;
+  assert.deepEqual(audit.slice(auditBefore).map((e) => e.action), ["set_secret", "set_secret_failed"]);
+  assert.ok(!JSON.stringify(audit).includes(SECRET.slice(0, 8)));
+
+  /* ===== 17. A save fails if another route changed after the cross-route check ===== */
+  const guestVersion = table.get("guestChat")?.version ?? 0;
+  beforeSave = () => {
+    table.set("vision", { endpoints: JSON.stringify(seed.vision), version: (table.get("vision")?.version ?? 0) + 1 });
+  };
+  await assert.rejects(
+    () => admin.handler(adminEvent("adminSaveModelRoute", { route: "guestChat", endpoints: JSON.stringify(seed.guestChat), expectedVersion: guestVersion })),
+    /Someone else changed this route/,
+  );
 
   console.info = console.log;
   process.stdout.write("model routing checks passed\n");

@@ -29,6 +29,7 @@ const RAG_CORPUS = process.env.RAG_CORPUS || 'projects/deductive-jet-464913-p8/l
 const RAG_ENABLED = process.env.RAG_ENABLED !== 'false';
 const RAG_SIMILARITY_TOP_K = Math.max(1, Math.min(Number(process.env.RAG_SIMILARITY_TOP_K || 4), 10));
 const RAG_CONTEXT_MAX_CHARS = Math.max(1000, Number(process.env.RAG_CONTEXT_MAX_CHARS || 8000));
+const RAG_TIMEOUT_MS = Math.max(500, Math.min(Number(process.env.RAG_TIMEOUT_MS || 5000), 10000));
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite';
 const GEMINI_CHAT_FALLBACK_MODELS = (process.env.GEMINI_CHAT_FALLBACK_MODELS || GEMINI_FALLBACK_MODEL)
   .split(',')
@@ -353,6 +354,7 @@ async function queryRAG(userMessage: string): Promise<string> {
  * Routes to appropriate function based on field name
  */
 export async function handler(event: any) {
+  const requestStartedAt = Date.now();
   // AppSync sends fieldName in event.info.fieldName
   const fieldName = event.info?.fieldName || event.fieldName;
   const args = event.arguments || event;
@@ -371,13 +373,13 @@ export async function handler(event: any) {
   try {
     switch (fieldName) {
       case 'gemmaChat':
-        return await gemmaChat(args, event);
+        return await gemmaChat(args, event, requestStartedAt);
       case 'geminiVision':
         await enforceAnonymousDailyChatLimit(args, event);
-        return await geminiVision(args);
+        return await geminiVision(args, requestStartedAt);
       case 'extractJournalFields':
         await enforceAnonymousDailyChatLimit(args, event);
-        return await extractJournalFields(args);
+        return await extractJournalFields(args, requestStartedAt);
       default:
         console.error('Unknown field:', fieldName);
         console.error('Event keys:', Object.keys(event));
@@ -412,7 +414,7 @@ function enabledOrder(endpoints: ModelEndpoint[]): string[] {
  * signedInChat route and guests use guestChat; each is an ordered list of
  * endpoints set in the admin portal (seeded with today's order).
  */
-async function gemmaChat(args: { messages: string[]; systemPrompt?: string; deviceId?: string; maxOutputTokens?: number }, event: any) {
+async function gemmaChat(args: { messages: string[]; systemPrompt?: string; deviceId?: string; maxOutputTokens?: number }, event: any, requestStartedAt = Date.now()) {
   await enforceAnonymousDailyChatLimit(args, event);
 
   const { messages: messagesJson, systemPrompt } = args;
@@ -426,7 +428,11 @@ async function gemmaChat(args: { messages: string[]; systemPrompt?: string; devi
   const latestUserMessage = [...messages].reverse().find(m => m.role === 'user')?.content || '';
 
   // Query RAG corpus for relevant equipment profiles, recipes, etc.
-  const ragContext = await queryRAG(latestUserMessage);
+  // RAG is optional context: cap it so the model calls keep their budget.
+  const ragContext = await withDeadline(queryRAG(latestUserMessage), RAG_TIMEOUT_MS, 'rag').catch(() => {
+    console.warn(`RAG retrieval skipped after ${RAG_TIMEOUT_MS} ms`);
+    return '';
+  });
 
   // Build enriched system prompt: RAG context FIRST, then base prompt
   // Placing corrections before the general instructions gives them higher priority
@@ -544,7 +550,7 @@ Use the above data in your response. Now follow the general instructions below.
       modelUsed: endpoint.modelId,
       providerUsed: endpoint.id,
     };
-  });
+  }, { elapsedBeforeMs: Date.now() - requestStartedAt });
 
   if (!outcome.ok) {
     console.error('All chat model endpoints failed', { route, reasons: outcome.reasons });
@@ -751,7 +757,7 @@ async function maybeEnhanceVisionWithRag(
  * The AppSync field is still named `geminiVision` for backward compatibility, but the configured
  * provider may be Gemma. Do not rename the field until all clients/schema references migrate.
  */
-async function geminiVision(args: { imageBase64: string; prompt?: string }) {
+async function geminiVision(args: { imageBase64: string; prompt?: string }, requestStartedAt = Date.now()) {
   const { imageBase64, prompt = 'What kind of coffee beans or equipment is in this image? Provide details about origin, roast level, grinder type, or any other relevant information.' } = args;
   const startedAt = Date.now();
   const config = await loadRouteConfig('vision');
@@ -823,7 +829,7 @@ async function geminiVision(args: { imageBase64: string; prompt?: string }) {
       (enhancedPrompt, timeoutMs) => analyzeImageWithOpenAIStyle(endpoint, imageBase64, enhancedPrompt, timeoutMs),
       context,
     );
-  });
+  }, { elapsedBeforeMs: Date.now() - requestStartedAt });
 
   if (!outcome.ok) {
     console.error('All vision model endpoints failed; returning non-throwing vision result', { reasons: outcome.reasons });
@@ -856,7 +862,7 @@ async function geminiVision(args: { imageBase64: string; prompt?: string }) {
 /**
  * Extract journal fields from a chat conversation
  */
-async function extractJournalFields(args: { messages: string[] }) {
+async function extractJournalFields(args: { messages: string[] }, requestStartedAt = Date.now()) {
   const { messages: messagesJson } = args;
 
   // Parse messages from JSON strings
@@ -922,9 +928,10 @@ Return ONLY the JSON object, no markdown, no explanation.`;
       };
       console.log(`Using extraction model: ${endpoint.modelId}`);
       const result = await callGeminiAcrossLocations(endpoint.modelId, payload, GEMINI_CHAT_FALLBACK_LOCATIONS, context.remainingMs);
+      const text = result?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!text) return null;
       return {
-        // An empty answer parses as no fields, as before.
-        responseText: result?.candidates?.[0]?.content?.parts?.[0]?.text || '{}',
+        responseText: text,
         tokensUsed: result?.usageMetadata?.totalTokenCount || 0,
       };
     }
@@ -938,18 +945,22 @@ Return ONLY the JSON object, no markdown, no explanation.`;
     const result: any = endpoint.type === 'vertex-openai'
       ? await callVertexOpenAI({ ...payload, stream: false }, context.remainingMs())
       : await callOpenAICompatibleEndpoint(endpoint, payload, context.remainingMs());
+    const text = extractOpenAIText(result);
+    if (!text) return null;
     return {
-      responseText: extractOpenAIText(result) || '{}',
+      responseText: text,
       tokensUsed: result?.usage?.total_tokens || 0,
     };
-  });
+  }, { elapsedBeforeMs: Date.now() - requestStartedAt });
 
-  if (!outcome.ok) {
+  // Every endpoint answered empty: parse as no fields, as before this change.
+  const allEmpty = !outcome.ok && outcome.reasons.length > 0 && outcome.reasons.every((r) => r.endsWith('_empty_response'));
+  if (!outcome.ok && !allEmpty) {
     console.error('extractJournalFields failed:', outcome.reasons.join(';'));
     throw new Error(`All extraction model endpoints failed: ${outcome.reasons.join(';')}`);
   }
 
-  const { responseText, tokensUsed } = outcome.result;
+  const { responseText, tokensUsed } = outcome.ok ? outcome.result : { responseText: '{}', tokensUsed: 0 };
 
     // Try to parse the JSON response
     try {

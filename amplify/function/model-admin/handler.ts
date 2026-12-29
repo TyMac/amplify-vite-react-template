@@ -52,7 +52,7 @@ export type AuditEntry = {
   changedAt: string;
   actorSub: string;
   actorEmail: string;
-  action: 'save_route' | 'set_secret' | 'clear_secret';
+  action: 'save_route' | 'set_secret' | 'clear_secret' | 'set_secret_failed' | 'clear_secret_failed';
   route?: string;
   oldOrder?: string;
   newOrder?: string;
@@ -60,12 +60,18 @@ export type AuditEntry = {
   secretKind?: string;
 };
 
+export type RouteVersion = { route: RouteName; version: number; exists: boolean };
+
 export type SecretMetadata = { name: string; description?: string; lastModified?: string };
 
 export interface AdminStore {
   getRoutes(): Promise<Partial<Record<RouteName, StoredRoute>>>;
-  /** Write the route and its audit entry together. Throws VersionConflictError on a stale version. */
-  saveRoute(route: RouteName, item: StoredRoute, expectedVersion: number, audit: AuditEntry): Promise<void>;
+  /**
+   * Write the route and its audit entry together, on condition that this
+   * route and every other route are still at the versions the save checked
+   * (the cross-route id check depends on them). Throws VersionConflictError.
+   */
+  saveRoute(route: RouteName, item: StoredRoute, expectedVersion: number, audit: AuditEntry, others: RouteVersion[]): Promise<void>;
   appendAudit(entry: AuditEntry): Promise<void>;
   listAudit(limit: number, nextToken?: string): Promise<{ items: AuditEntry[]; nextToken?: string }>;
   putSecret(name: string, value: string, description: string): Promise<void>;
@@ -161,7 +167,7 @@ function createAwsStore(): AdminStore {
       return routes;
     },
 
-    async saveRoute(route, item, expectedVersion, audit) {
+    async saveRoute(route, item, expectedVersion, audit, others) {
       const { client, sdk } = await dynamo();
       try {
         await client.send(new sdk.TransactWriteItemsCommand({
@@ -190,6 +196,15 @@ function createAwsStore(): AdminStore {
                 ConditionExpression: 'attribute_not_exists(sk)',
               },
             },
+            ...others.map((other) => ({
+              ConditionCheck: {
+                TableName: configTable,
+                Key: { route: { S: other.route } },
+                ConditionExpression: other.exists ? '#version = :v' : 'attribute_not_exists(#route)',
+                ExpressionAttributeNames: (other.exists ? { '#version': 'version' } : { '#route': 'route' }) as Record<string, string>,
+                ...(other.exists ? { ExpressionAttributeValues: { ':v': { N: String(other.version) } } } : {}),
+              },
+            })),
           ],
         }));
       } catch (error) {
@@ -336,6 +351,7 @@ async function currentRoutes() {
         label: ROUTE_LABELS[route],
         endpoints,
         version: stored.version,
+        exists: true,
         source: 'table' as const,
         updatedAt: stored.updatedAt,
         updatedBy: stored.updatedBy,
@@ -346,6 +362,7 @@ async function currentRoutes() {
       label: ROUTE_LABELS[route],
       endpoints: seed[route],
       version: stored?.version ?? 0,
+      exists: Boolean(stored),
       source: 'seed' as const,
       invalidSavedRow: Boolean(stored && !endpoints),
     };
@@ -459,7 +476,10 @@ async function saveRoute(args: Record<string, unknown>, actor: Actor) {
   };
 
   try {
-    await store().saveRoute(route, item, expectedVersion, audit);
+    const otherVersions: RouteVersion[] = routes
+      .filter((entry) => entry.route !== route)
+      .map((entry) => ({ route: entry.route, version: entry.version, exists: entry.exists }));
+    await store().saveRoute(route, item, expectedVersion, audit, otherVersions);
   } catch (error) {
     if (error instanceof VersionConflictError) {
       throw new AdminError('Someone else changed this route. Reload and try again.');
@@ -474,6 +494,32 @@ async function saveRoute(args: Record<string, unknown>, actor: Actor) {
     order: validation.endpoints.filter((e) => e.enabled).map((e) => e.id),
   });
   return { route, label: ROUTE_LABELS[route], endpoints: validation.endpoints, version: item.version, source: 'table', updatedAt: changedAt, updatedBy: actor.sub };
+}
+
+/**
+ * Key changes are audited before SSM is touched, so no key changes without a
+ * record. If the SSM call then fails, a *_failed record follows (best effort).
+ */
+async function auditedSecretChange(
+  actor: Actor,
+  endpointId: string,
+  kind: SecretKind,
+  action: 'set_secret' | 'clear_secret',
+  change: () => Promise<void>,
+): Promise<string> {
+  const changedAt = nowIso();
+  const base = { scope: AUDIT_SCOPE, actorSub: actor.sub, actorEmail: actor.email, endpointId, secretKind: kind };
+  await store().appendAudit({ ...base, sk: `${changedAt}#${randomUUID()}`, changedAt, action });
+  try {
+    await change();
+  } catch (error) {
+    const failedAt = nowIso();
+    await store()
+      .appendAudit({ ...base, sk: `${failedAt}#${randomUUID()}`, changedAt: failedAt, action: `${action}_failed` })
+      .catch((auditError) => console.error('Could not record a failed key change', { endpointId, kind, errorName: errorName(auditError) }));
+    throw error;
+  }
+  return changedAt;
 }
 
 async function findKeyEndpoint(endpointId: string): Promise<ModelEndpoint> {
@@ -500,20 +546,11 @@ async function setSecret(args: Record<string, unknown>, actor: Actor) {
     throw new AdminError('The value must be 8 to 4096 printable characters with no spaces');
   }
 
-  const setAt = nowIso();
   const last4 = value.length >= 16 ? value.slice(-4) : null;
   const name = secretParameterName(secretPrefix(), endpointId, kind);
-  await store().putSecret(name, value, JSON.stringify({ last4, setAt, setBy: actor.sub }));
-  await store().appendAudit({
-    scope: AUDIT_SCOPE,
-    sk: `${setAt}#${randomUUID()}`,
-    changedAt: setAt,
-    actorSub: actor.sub,
-    actorEmail: actor.email,
-    action: 'set_secret',
-    endpointId,
-    secretKind: kind,
-  });
+  const setAt = await auditedSecretChange(actor, endpointId, kind, 'set_secret', () =>
+    store().putSecret(name, value, JSON.stringify({ last4, setAt: nowIso(), setBy: actor.sub })),
+  );
   console.info('Model endpoint key set', { endpointId, kind, actorSub: actor.sub });
   return { endpointId, kind, set: true, last4, setAt };
 }
@@ -524,18 +561,8 @@ async function clearSecret(args: Record<string, unknown>, actor: Actor) {
   if (!isSecretKind(kind)) throw new AdminError('Unknown key type');
   if (!ENDPOINT_ID_PATTERN.test(endpointId)) throw new AdminError('Unknown endpoint');
 
-  const changedAt = nowIso();
-  await store().deleteSecret(secretParameterName(secretPrefix(), endpointId, kind));
-  await store().appendAudit({
-    scope: AUDIT_SCOPE,
-    sk: `${changedAt}#${randomUUID()}`,
-    changedAt,
-    actorSub: actor.sub,
-    actorEmail: actor.email,
-    action: 'clear_secret',
-    endpointId,
-    secretKind: kind,
-  });
+  const name = secretParameterName(secretPrefix(), endpointId, kind);
+  await auditedSecretChange(actor, endpointId, kind, 'clear_secret', () => store().deleteSecret(name));
   console.info('Model endpoint key cleared', { endpointId, kind, actorSub: actor.sub });
   return { endpointId, kind, set: false };
 }

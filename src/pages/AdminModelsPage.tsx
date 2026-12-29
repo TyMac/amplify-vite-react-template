@@ -575,7 +575,7 @@ function AuditPanel(props: { items: AuditItem[] }) {
                 </>
               ) : (
                 <>
-                  {item.action === "set_secret" ? "set" : "removed"} the {SECRET_LABELS[item.secretKind as SecretKind] ?? "key"} for{" "}
+                  {{ set_secret: "set", clear_secret: "removed", set_secret_failed: "failed to set", clear_secret_failed: "failed to remove" }[item.action] ?? item.action} the {SECRET_LABELS[item.secretKind as SecretKind] ?? "key"} for{" "}
                   <span className="font-medium">{item.endpointId}</span>
                 </>
               )}

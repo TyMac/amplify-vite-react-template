@@ -29,6 +29,11 @@ const ROUTE_CACHE_TTL_MS = 60_000;
 const ROUTE_ERROR_CACHE_TTL_MS = 10_000;
 const SECRET_CACHE_TTL_MS = 60_000;
 const MIN_ATTEMPT_MS = 250;
+/**
+ * The whole request (quota check, RAG and every model call) must finish inside
+ * AppSync's 30 s. Leave a second for Lambda and AppSync overhead.
+ */
+export const REQUEST_BUDGET_MS = 29_000;
 
 export type RouteItem = {
   endpoints?: string;
@@ -300,17 +305,21 @@ export async function runRoute<T>(
   route: RouteName,
   endpoints: ModelEndpoint[],
   attempt: (endpoint: ModelEndpoint, context: AttemptContext) => Promise<T | null>,
+  options: { elapsedBeforeMs?: number } = {},
 ): Promise<RouteSuccess<T> | RouteFailure> {
   const enabled = endpoints.filter((endpoint) => endpoint.enabled);
   const requestedProvider = enabled[0]?.id || 'none';
   const reasons: string[] = [];
   const start = now();
+  // Time already spent on this request (quota check, RAG) comes off the end of
+  // the route: the last endpoints lose time, never the AppSync limit.
+  const requestLimitMs = REQUEST_BUDGET_MS - Math.max(0, options.elapsedBeforeMs ?? 0);
   let cumulativeMs = 0;
 
   for (let index = 0; index < enabled.length; index += 1) {
     const endpoint = enabled[index];
     cumulativeMs += endpoint.timeoutMs;
-    const deadline = start + cumulativeMs;
+    const deadline = start + Math.min(cumulativeMs, requestLimitMs);
     const remaining = deadline - now();
     if (remaining < MIN_ATTEMPT_MS) {
       reasons.push(`${endpoint.id}_skipped_no_time`);
