@@ -14,10 +14,8 @@
 import assert from "node:assert/strict";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { X509Certificate } from "node:crypto";
+import { makeSelfSignedCert } from "./helpers/self-signed-cert.ts";
 import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { lookup as realLookup } from "node:dns";
 import {
@@ -176,35 +174,16 @@ async function main() {
   );
 
   /* ---------- production HTTPS transport, end to end ---------- */
-  // A self-signed certificate made for this run (no key is kept). The safe
-  // lookup is real except that it allows 127.0.0.1, so the request can reach
-  // the local server; everything else (node:https, the lookup's callback
-  // shape under autoSelectFamily, TLS checks, response handling) is production code.
-  // Needs the openssl CLI to make the certificate. CI (amplify.yml) installs
-  // it and sets REQUIRE_TLS_TEST=1, so there a missing openssl is a failure.
-  // A local run without openssl skips only this block, and says so.
-  let hasOpenssl = true;
-  try {
-    execFileSync("openssl", ["version"], { stdio: "ignore" });
-  } catch {
-    hasOpenssl = false;
-  }
-  if (!hasOpenssl && process.env.REQUIRE_TLS_TEST === "1") throw new Error("openssl is required for the TLS end-to-end test");
-  if (!hasOpenssl) process.stdout.write("SKIPPED: production HTTPS success-path test (openssl not available)\n");
-  const certDir = hasOpenssl ? mkdtempSync(join(tmpdir(), "endpoint-safety-")) : "";
-  if (hasOpenssl) try {
-    // A config file instead of -addext, so OpenSSL 1.0.2 (Amazon Linux 2) and 3.x both work.
-    writeFileSync(join(certDir, "req.cnf"), [
-      "[req]", "distinguished_name = dn", "x509_extensions = v3", "prompt = no",
-      "[dn]", "CN = model.test",
-      "[v3]", "subjectAltName = DNS:model.test", "",
-    ].join("\n"));
-    execFileSync("openssl", [
-      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config", join(certDir, "req.cnf"),
-      "-keyout", join(certDir, "key.pem"), "-out", join(certDir, "cert.pem"),
-    ], { stdio: "ignore" });
-    const cert = readFileSync(join(certDir, "cert.pem"));
-    const tlsServer = createHttpsServer({ key: readFileSync(join(certDir, "key.pem")), cert }, (req, res) => {
+  // A throwaway self-signed certificate made in memory with node:crypto (see
+  // helpers/self-signed-cert.ts), so this needs nothing from the build image.
+  // The safe lookup is real except that it allows 127.0.0.1, so the request
+  // can reach the local server; everything else (node:https, the lookup's
+  // callback shape under autoSelectFamily, TLS checks, response handling) is
+  // production code.
+  {
+    const { cert, key } = makeSelfSignedCert("model.test");
+    assert.equal(new X509Certificate(cert).subjectAltName, "DNS:model.test");
+    const tlsServer = createHttpsServer({ key, cert }, (req, res) => {
       if (req.url === "/redirect") {
         res.writeHead(301, { Location: "https://169.254.169.254/" });
         res.end();
@@ -242,8 +221,6 @@ async function main() {
       (error: unknown) => error instanceof EndpointSafetyError && error.errorType === "blocked_address",
     );
     tlsServer.close();
-  } finally {
-    rmSync(certDir, { recursive: true, force: true });
   }
 
   /* ---------- redirects, size cap and timeout over real sockets ---------- */

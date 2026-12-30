@@ -9,10 +9,7 @@ backend:
         - PATH="$PWD/bin:$PATH" sfw npm ci --cache .npm --prefer-offline
         # AI model routing and admin checks (story A1). No network; a failure stops the deploy.
         - npx tsx scripts/test-model-routing.ts
-        # The safety test's TLS block makes a throwaway certificate with the openssl
-        # CLI, which the build image lacks; install it and require that block here.
-        - command -v openssl || dnf install -y openssl || yum install -y openssl
-        - REQUIRE_TLS_TEST=1 npx tsx scripts/test-endpoint-safety.ts
+        - npx tsx scripts/test-endpoint-safety.ts
         - npx tsx scripts/test-lumo-chat-routing.ts
         - npx ampx pipeline-deploy --branch $AWS_BRANCH --app-id $AWS_APP_ID
 frontend:
