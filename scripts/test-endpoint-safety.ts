@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer as createTcpServer, type AddressInfo } from "node:net";
@@ -180,10 +180,9 @@ async function main() {
   // lookup is real except that it allows 127.0.0.1, so the request can reach
   // the local server; everything else (node:https, the lookup's callback
   // shape under autoSelectFamily, TLS checks, response handling) is production code.
-  // Needs the openssl CLI to make the certificate. Amplify's build image has
-  // none, so there this block is skipped (and says so); every refusal check
-  // above and below still runs. Set REQUIRE_TLS_TEST=1 to make a missing
-  // openssl a failure instead.
+  // Needs the openssl CLI to make the certificate. CI (amplify.yml) installs
+  // it and sets REQUIRE_TLS_TEST=1, so there a missing openssl is a failure.
+  // A local run without openssl skips only this block, and says so.
   let hasOpenssl = true;
   try {
     execFileSync("openssl", ["version"], { stdio: "ignore" });
@@ -194,9 +193,14 @@ async function main() {
   if (!hasOpenssl) process.stdout.write("SKIPPED: production HTTPS success-path test (openssl not available)\n");
   const certDir = hasOpenssl ? mkdtempSync(join(tmpdir(), "endpoint-safety-")) : "";
   if (hasOpenssl) try {
+    // A config file instead of -addext, so OpenSSL 1.0.2 (Amazon Linux 2) and 3.x both work.
+    writeFileSync(join(certDir, "req.cnf"), [
+      "[req]", "distinguished_name = dn", "x509_extensions = v3", "prompt = no",
+      "[dn]", "CN = model.test",
+      "[v3]", "subjectAltName = DNS:model.test", "",
+    ].join("\n"));
     execFileSync("openssl", [
-      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=model.test",
-      "-addext", "subjectAltName=DNS:model.test",
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config", join(certDir, "req.cnf"),
       "-keyout", join(certDir, "key.pem"), "-out", join(certDir, "cert.pem"),
     ], { stdio: "ignore" });
     const cert = readFileSync(join(certDir, "cert.pem"));
