@@ -9,6 +9,7 @@ backend:
         - PATH="$PWD/bin:$PATH" sfw npm ci --cache .npm --prefer-offline
         # AI model routing and admin checks (story A1). No network; a failure stops the deploy.
         - npx tsx scripts/test-model-routing.ts
+        - npx tsx scripts/test-endpoint-safety.ts
         - npx tsx scripts/test-lumo-chat-routing.ts
         - npx ampx pipeline-deploy --branch $AWS_BRANCH --app-id $AWS_APP_ID
 frontend:

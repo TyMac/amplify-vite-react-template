@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { GoogleAuth } from "google-auth-library";
+import { installFetchTransport } from "./helpers/fetch-transport.ts";
 
 process.env.CHAT_MODEL_PROVIDER = "gemma4";
 process.env.VISION_MODEL_PROVIDER = "gemma4";
@@ -41,6 +42,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   fetchCalls.push({ url, method: init?.method, headers, body });
   return fetchImpl(url, init);
 }) as typeof fetch;
+installFetchTransport();
 
 const fakeGcpClient = {
   async request({ url, data }: { url: string; data: Record<string, unknown> }) {

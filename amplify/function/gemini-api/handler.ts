@@ -1,12 +1,13 @@
 import { GoogleAuth } from 'google-auth-library';
 import { DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
 import { getAnonymousQuotaKey, isAuthenticatedAppSyncRequest } from './requestAuth';
-import type { ModelEndpoint } from '../shared/modelRouting';
+import { isAdminAppSyncRequest, isRouteName, type ModelEndpoint } from '../shared/modelRouting';
 import {
   type AttemptContext,
   callOpenAICompatibleEndpoint,
   loadRouteConfig,
   runRoute,
+  testModelEndpoint,
   withDeadline,
 } from './modelRouter';
 
@@ -380,6 +381,8 @@ export async function handler(event: any) {
       case 'extractJournalFields':
         await enforceAnonymousDailyChatLimit(args, event);
         return await extractJournalFields(args, requestStartedAt);
+      case 'adminTestModelEndpoint':
+        return await adminTestModelEndpoint(args, event);
       default:
         console.error('Unknown field:', fieldName);
         console.error('Event keys:', Object.keys(event));
@@ -390,6 +393,26 @@ export async function handler(event: any) {
     console.error('Error stack:', error.stack);
     throw error;
   }
+}
+
+/**
+ * The admin portal's test button (story A2). AppSync allows only the admin
+ * group; this checks the Cognito group claim again, as the admin Lambda does.
+ * Runs here because only this Lambda's role can read endpoint keys.
+ */
+async function adminTestModelEndpoint(args: Record<string, unknown>, event: any): Promise<string> {
+  if (!isAdminAppSyncRequest(event, String(process.env.USER_POOL_ID || '').trim() || undefined)) {
+    console.warn('Endpoint test refused: caller is not in the admin group');
+    throw new Error('Unauthorized');
+  }
+  const route = args.route;
+  const endpointId = String(args.endpointId ?? '');
+  if (!isRouteName(route) || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(endpointId)) {
+    return JSON.stringify({ statusClass: null, errorType: 'invalid_request' });
+  }
+  const result = await testModelEndpoint(route, endpointId);
+  console.info('Model endpoint tested', { route, endpointId, ...result, actorSub: event?.identity?.claims?.sub });
+  return JSON.stringify(result);
 }
 
 function logModelSelected(kind: string, response: Record<string, any>) {

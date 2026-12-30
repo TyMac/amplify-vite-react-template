@@ -7,6 +7,8 @@
  * values live in SSM SecureString parameters under MODEL_ENDPOINT_SECRET_PREFIX.
  */
 
+import { checkEndpointUrl } from './endpointSafety';
+
 export const ROUTES = ['signedInChat', 'guestChat', 'vision', 'extraction'] as const;
 export type RouteName = (typeof ROUTES)[number];
 
@@ -150,18 +152,6 @@ export function buildSeedRoutes(env: Env): Record<RouteName, ModelEndpoint[]> {
   return { signedInChat, guestChat, vision, extraction };
 }
 
-/** URLs an admin may save for an openai-compatible endpoint before A2 lands. */
-export function allowedEndpointUrls(env: Env): string[] {
-  const urls = new Set<string>();
-  for (const endpoints of Object.values(buildSeedRoutes(env))) {
-    for (const endpoint of endpoints) {
-      if (endpoint.type === 'openai-compatible' && endpoint.baseUrl) urls.add(endpoint.baseUrl);
-    }
-  }
-  urls.add(String(env.LUMO_CHAT_URL || DEFAULT_LUMO_CHAT_URL).trim() || DEFAULT_LUMO_CHAT_URL);
-  return [...urls];
-}
-
 export function isRouteName(value: unknown): value is RouteName {
   return typeof value === 'string' && (ROUTES as readonly string[]).includes(value);
 }
@@ -174,10 +164,6 @@ export const ENDPOINT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,119}$/;
 
 export interface ValidationOptions {
-  /** URLs allowed for openai-compatible endpoints while custom URLs are off. */
-  allowedUrls: string[];
-  /** Stays false until A2 (endpoint safety) is done. */
-  customUrlsEnabled: boolean;
   /** Seeded endpoints, so a saved seed endpoint keeps its legacy secret. */
   seedEndpoints?: ModelEndpoint[];
 }
@@ -232,18 +218,12 @@ export function validateRouteEndpoints(route: RouteName, input: unknown, options
     if (type === 'openai-compatible') {
       if (!baseUrl) {
         errors.push(`${where}: an OpenAI-compatible endpoint needs a URL`);
-      } else if (!options.customUrlsEnabled && !options.allowedUrls.includes(baseUrl)) {
-        errors.push(`${where}: custom endpoint URLs stay off until endpoint safety checks (story A2) are in place`);
+      } else if (baseUrl.length > 500) {
+        errors.push(`${where}: URL is too long`);
       } else {
-        let parsed: URL | null = null;
-        try {
-          parsed = new URL(baseUrl);
-        } catch {
-          errors.push(`${where}: URL is not valid`);
-        }
-        if (parsed && (parsed.protocol !== 'https:' || parsed.username || parsed.password)) {
-          errors.push(`${where}: URL must be HTTPS with no user info`);
-        }
+        // DNS is checked separately when saving, and again on every request.
+        const check = checkEndpointUrl(baseUrl);
+        if (!check.ok) errors.push(`${where}: ${check.message}`);
       }
     } else {
       if (baseUrl) errors.push(`${where}: Vertex AI endpoints take no URL`);
@@ -352,4 +332,41 @@ export function isAdminAppSyncRequest(
       ? rawGroups.split(/[\s,]+/)
       : [];
   return groups.includes('admin');
+}
+
+/* ------------------------------------------------------------------ */
+/* Keys bound to a URL (story A2)                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * An endpoint key is stored together with the URL it was set for, in the same
+ * SSM value, so the binding and the key change together. The chat Lambda
+ * sends a key only to that exact URL: a key never follows its endpoint id to
+ * another URL, whatever the order of saves, key changes or cache expiry.
+ */
+export function wrapBoundSecret(url: string, value: string): string {
+  return JSON.stringify({ v: 1, url, value });
+}
+
+export type BoundSecretState = 'ok' | 'missing' | 'unbound' | 'url_mismatch';
+
+export function unwrapBoundSecret(raw: string | undefined, url: string | undefined): { value: string; state: BoundSecretState } {
+  if (!raw) return { value: '', state: 'missing' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { value: '', state: 'unbound' }; // a plain value from before A2: never sent
+  }
+  const envelope = parsed as { v?: unknown; url?: unknown; value?: unknown } | null;
+  if (!envelope || envelope.v !== 1 || typeof envelope.url !== 'string' || typeof envelope.value !== 'string' || !envelope.value) {
+    return { value: '', state: 'unbound' };
+  }
+  if (!url || envelope.url !== url) return { value: '', state: 'url_mismatch' };
+  return { value: envelope.value, state: 'ok' };
+}
+
+/** The seeded Lumo URL: the legacy Amplify secret is sent only there. */
+export function legacyLumoUrl(env: Env): string {
+  return String(env.LUMO_CHAT_URL || DEFAULT_LUMO_CHAT_URL).trim() || DEFAULT_LUMO_CHAT_URL;
 }

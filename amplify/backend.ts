@@ -133,6 +133,8 @@ const modelEndpointSecretArn = `arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACC
 const chatLambda = backend.geminiApi.resources.lambda as LambdaFunction;
 chatLambda.addEnvironment("MODEL_ROUTING_TABLE_NAME", modelRoutingTable.tableName);
 chatLambda.addEnvironment("MODEL_ENDPOINT_SECRET_PREFIX", modelEndpointSecretPrefix);
+// The admin test button (story A2) runs in this Lambda and re-checks the admin group claim.
+chatLambda.addEnvironment("USER_POOL_ID", backend.auth.resources.userPool.userPoolId);
 chatLambda.addToRolePolicy(
   new PolicyStatement({
     effect: Effect.ALLOW,
