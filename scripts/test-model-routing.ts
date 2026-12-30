@@ -747,6 +747,25 @@ async function main() {
   assert.equal(legacyHome.apiKey, "legacy-lumo-key-0000");
   ssm.delete(orParam);
 
+  /* ===== A2-4b. A test after a key rotation leaves chat on the new key ===== */
+  table.set("vision", {
+    endpoints: JSON.stringify([custom("openrouter", "https://openrouter.ai/api/v1/chat/completions"), { ...gemini, timeoutMs: 20000 }]),
+    version: (table.get("vision")?.version ?? 0) + 1,
+  });
+  await admin.handler(adminEvent("adminSetEndpointSecret", { endpointId: "openrouter", kind: "api-key", value: SECRET }));
+  clock += 61_000;
+  fetchCalls.length = 0;
+  await chatHandler(imageEvent); // warms both caches with the old key
+  assert.equal(fetchCalls.at(-1)!.headers.authorization, `Bearer ${SECRET}`);
+  const ROTATED = "rotated-fake-test-key-not-real-0123456789-ABCD";
+  await admin.handler(adminEvent("adminSetEndpointSecret", { endpointId: "openrouter", kind: "api-key", value: ROTATED }));
+  fetchCalls.length = 0;
+  assert.equal((await runTest("openrouter")).errorType, "ok");
+  assert.equal(fetchCalls.at(-1)!.headers.authorization, `Bearer ${ROTATED}`, "the test sends the new key");
+  await chatHandler(imageEvent); // inside the same minute: no cache reset
+  assert.equal(fetchCalls.at(-1)!.headers.authorization, `Bearer ${ROTATED}`, "chat after the test sends the new key, not the old one");
+  await admin.handler(adminEvent("adminClearEndpointSecret", { endpointId: "openrouter", kind: "api-key" }));
+
   /* ===== A2-5. The test button reports read errors instead of guessing ===== */
   router.setModelRouterDepsForTests({
     now: () => clock,
