@@ -180,8 +180,20 @@ async function main() {
   // lookup is real except that it allows 127.0.0.1, so the request can reach
   // the local server; everything else (node:https, the lookup's callback
   // shape under autoSelectFamily, TLS checks, response handling) is production code.
-  const certDir = mkdtempSync(join(tmpdir(), "endpoint-safety-"));
+  // Needs the openssl CLI to make the certificate. Amplify's build image has
+  // none, so there this block is skipped (and says so); every refusal check
+  // above and below still runs. Set REQUIRE_TLS_TEST=1 to make a missing
+  // openssl a failure instead.
+  let hasOpenssl = true;
   try {
+    execFileSync("openssl", ["version"], { stdio: "ignore" });
+  } catch {
+    hasOpenssl = false;
+  }
+  if (!hasOpenssl && process.env.REQUIRE_TLS_TEST === "1") throw new Error("openssl is required for the TLS end-to-end test");
+  if (!hasOpenssl) process.stdout.write("SKIPPED: production HTTPS success-path test (openssl not available)\n");
+  const certDir = hasOpenssl ? mkdtempSync(join(tmpdir(), "endpoint-safety-")) : "";
+  if (hasOpenssl) try {
     execFileSync("openssl", [
       "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=model.test",
       "-addext", "subjectAltName=DNS:model.test",
