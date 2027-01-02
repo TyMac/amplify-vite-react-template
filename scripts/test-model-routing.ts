@@ -247,7 +247,7 @@ async function main() {
   assert.equal(seed.signedInChat[0].modelId, "apertus-15");
   assert.equal(seed.signedInChat[0].timeoutMs, 24000);
   assert.equal(seed.signedInChat[1].modelId, "google/gemma-4-26b-a4b-it-maas");
-  assert.equal(seed.signedInChat[2].modelId, "gemini-2.5-flash-lite");
+  assert.equal(seed.signedInChat[2].modelId, "gemini-3.5-flash-lite");
   for (const route of routing.ROUTES) {
     const result = routing.validateRouteEndpoints(route, seed[route], { seedEndpoints: seed[route] });
     assert.equal(result.ok, true, `seed for ${route} must validate: ${result.errors.join("; ")}`);
@@ -258,7 +258,7 @@ async function main() {
   /* ===== 3. Validation ===== */
   const opts = {};
   const gem = (id: string, timeoutMs: number, extra: Record<string, unknown> = {}) => ({
-    id, name: id, type: "vertex-gemini", modelId: "gemini-2.5-flash-lite", timeoutMs, enabled: true, ...extra,
+    id, name: id, type: "vertex-gemini", modelId: "gemini-3.5-flash-lite", timeoutMs, enabled: true, ...extra,
   });
   assert.equal(routing.validateRouteEndpoints("guestChat", [gem("a", 15000), gem("b", 14999)], opts).ok, true);
   const tooLong = routing.validateRouteEndpoints("guestChat", [gem("a", 15000), gem("b", 15000)], opts);
@@ -408,6 +408,11 @@ async function main() {
   assert.equal(result.fallbackReason, "lumo_timeout");
   assert.ok(Date.now() - started < 3000, "timed out near the configured 1 s");
   const geminiCall = vertexCalls.filter((c) => c.url.includes(GEMINI_MARKER)).at(-1)!;
+  assert.match(
+    geminiCall.url,
+    /^https:\/\/aiplatform\.googleapis\.com\/v1\/projects\/[^/]+\/locations\/global\/publishers\/google\/models\/gemini-3\.5-flash-lite:generateContent$/,
+    "story A3: Gemini goes to the global host, not a regional one",
+  );
   assert.ok(geminiCall.timeout! <= 5000 && geminiCall.timeout! > 3000, `Gemini gets the carried-forward budget, got ${geminiCall.timeout}`);
   router.setModelRouterDepsForTests({
     now: () => clock,
@@ -422,10 +427,14 @@ async function main() {
   await admin.handler(adminEvent("adminSaveModelRoute", { route: "signedInChat", endpoints: JSON.stringify(seed.signedInChat), expectedVersion: 3 }));
   clock += 61_000;
   fetchCalls.length = 0;
+  logLines.length = 0;
   result = JSON.parse(await chatHandler(chatEvent(true)));
-  assert.equal(result.fallbackReason, "lumo_missing_key");
+  assert.equal(result.fallbackReason, "lumo_not_configured", "story A3: a missing key is skipped, not tried");
   assert.equal(result.providerUsed, "gemma4");
   assert.equal(fetchCalls.length, 0, "no request sent without a key");
+  const keySkip = logLines.filter((l) => l.startsWith("Model endpoint not configured; skipping"));
+  assert.equal(keySkip.length, 1, "one skip log line");
+  assert.match(keySkip[0], /"endpointId":"lumo".*"missing":\["api-key"\]/);
 
   /* ===== 11. Admin-set key: stored only in SSM, shown as set + last four ===== */
   logLines.length = 0;
@@ -729,7 +738,8 @@ async function main() {
   fetchCalls.length = 0;
   const moved = JSON.parse(await chatHandler(imageEvent));
   assert.equal(fetchCalls.filter((c) => c.url.includes("llm.example.org")).length, 0, "no request with the key to the new URL");
-  assert.match(String(moved.fallbackReason), /openrouter_key_url_mismatch/);
+  assert.match(String(moved.fallbackReason), /openrouter_not_configured/);
+  assert.ok(logLines.some((l) => l.startsWith("Model endpoint not configured; skipping") && l.includes('"endpointId":"openrouter"') && l.includes('"keyBoundToAnotherUrl":true')), "a key bound to another URL counts as absent");
   assert.equal((await runTest("openrouter")).errorType, "key_url_mismatch");
   // Cache-level check: a cached envelope for URL A is not used for URL B.
   const cachedA = await router.resolveEndpointSecrets(custom("openrouter", "https://openrouter.ai/api/v1/chat/completions") as any);

@@ -22,12 +22,16 @@ export const geminiApi = defineFunction({
     RAG_ENABLED: "true",
     RAG_SIMILARITY_TOP_K: "4",
     RAG_CONTEXT_MAX_CHARS: "8000",
-    // Stable Gemini fallback. Keep RAG in us-south1, but call Gemini fallback
-    // through us-central1 first because older 2.0 Flash in us-south1 returned
-    // 404, and the Vertex regional API style does not support `global` here.
-    GEMINI_FALLBACK_LOCATIONS: "us-central1,us-south1",
-    GEMINI_CHAT_FALLBACK_LOCATIONS: "us-central1,us-south1",
-    GEMINI_VISION_FALLBACK_LOCATIONS: "us-central1,us-south1",
-    // RAG_CORPUS_ID: 'projects/deductive-jet-464913-p8/locations/us-south1/ragCorpora/4611686018427387904',
+    // Gemini fallback (story A3): gemini-3.5-flash-lite is served only at
+    // `global` and the `us`/`eu` multi-regions, not us-central1 or us-south1.
+    // callVertexAI uses the aiplatform.googleapis.com host for `global`.
+    GEMINI_FALLBACK_LOCATIONS: "global",
+    GEMINI_CHAT_FALLBACK_LOCATIONS: "global",
+    GEMINI_VISION_FALLBACK_LOCATIONS: "global",
+    // RAG stays in us-south1. Set here (story A3) with the same values the
+    // handler's fall-backs hold, so those fall-backs can be removed later.
+    RAG_LOCATION: "us-south1",
+    RAG_CORPUS:
+      "projects/deductive-jet-464913-p8/locations/us-south1/ragCorpora/4611686018427387904",
   },
 });

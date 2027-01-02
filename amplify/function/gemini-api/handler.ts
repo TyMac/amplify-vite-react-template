@@ -1,11 +1,15 @@
 import { GoogleAuth } from 'google-auth-library';
 import { DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
 import { getAnonymousQuotaKey, isAuthenticatedAppSyncRequest } from './requestAuth';
-import { isAdminAppSyncRequest, isRouteName, type ModelEndpoint } from '../shared/modelRouting';
+import { DEFAULT_GEMINI_MODEL, isAdminAppSyncRequest, isRouteName, type ModelEndpoint, type RouteName } from '../shared/modelRouting';
 import {
   type AttemptContext,
+  type EndpointSecrets,
+  type GoogleSettings,
   callOpenAICompatibleEndpoint,
   loadRouteConfig,
+  missingRagSettings,
+  prepareEndpoint,
   runRoute,
   testModelEndpoint,
   withDeadline,
@@ -31,12 +35,13 @@ const RAG_ENABLED = process.env.RAG_ENABLED !== 'false';
 const RAG_SIMILARITY_TOP_K = Math.max(1, Math.min(Number(process.env.RAG_SIMILARITY_TOP_K || 4), 10));
 const RAG_CONTEXT_MAX_CHARS = Math.max(1000, Number(process.env.RAG_CONTEXT_MAX_CHARS || 8000));
 const RAG_TIMEOUT_MS = Math.max(500, Math.min(Number(process.env.RAG_TIMEOUT_MS || 5000), 10000));
-const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite';
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || DEFAULT_GEMINI_MODEL;
 const GEMINI_CHAT_FALLBACK_MODELS = (process.env.GEMINI_CHAT_FALLBACK_MODELS || GEMINI_FALLBACK_MODEL)
   .split(',')
   .map((model) => model.trim())
   .filter((model, index, models) => model && models.indexOf(model) === index);
-const GEMINI_FALLBACK_LOCATIONS = (process.env.GEMINI_FALLBACK_LOCATIONS || `us-central1,${VERTEX_LOCATION}`)
+// gemini-3.5-flash-lite is served at `global`, not us-central1 or us-south1 (story A3).
+const GEMINI_FALLBACK_LOCATIONS = (process.env.GEMINI_FALLBACK_LOCATIONS || 'global')
   .split(',')
   .map((location) => location.trim())
   .filter((location, index, locations) => location && locations.indexOf(location) === index);
@@ -49,6 +54,20 @@ const GEMINI_VISION_FALLBACK_LOCATIONS = (process.env.GEMINI_VISION_FALLBACK_LOC
   .split(',')
   .map((location) => location.trim())
   .filter((location, index, locations) => location && locations.indexOf(location) === index);
+/** What the readiness step (story A3) checks: the values this handler will use. */
+const GOOGLE_SETTINGS: GoogleSettings = {
+  GCP_PROJECT_ID,
+  GCP_PROJECT_NUMBER,
+  WORKLOAD_POOL_ID,
+  WORKLOAD_PROVIDER_ID,
+  SERVICE_ACCOUNT_EMAIL,
+  VERTEX_OPENAI_LOCATION,
+  GEMINI_CHAT_FALLBACK_LOCATIONS,
+  GEMINI_VISION_FALLBACK_LOCATIONS,
+  RAG_LOCATION,
+  RAG_CORPUS,
+};
+const prepareFor = (route: RouteName) => (endpoint: ModelEndpoint) => prepareEndpoint(route, endpoint, GOOGLE_SETTINGS);
 const AI_USAGE_LIMIT_TABLE_NAME = process.env.AI_USAGE_LIMIT_TABLE_NAME;
 const ANONYMOUS_DAILY_CHAT_LIMIT = Number(process.env.ANONYMOUS_DAILY_CHAT_LIMIT || 5);
 
@@ -109,7 +128,9 @@ async function getGCPClient() {
 async function callVertexAI(endpoint: string, payload: any, location?: string, timeoutMs?: number): Promise<any> {
   const client = await getGCPClient();
   const loc = location || VERTEX_LOCATION;
-  const url = `https://${loc}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT_ID}/locations/${loc}/${endpoint}`;
+  // `global` has no regional host: it is served from aiplatform.googleapis.com.
+  const host = loc === 'global' ? 'aiplatform.googleapis.com' : `${loc}-aiplatform.googleapis.com`;
+  const url = `https://${host}/v1/projects/${GCP_PROJECT_ID}/locations/${loc}/${endpoint}`;
 
   const response = await client.request({
     url,
@@ -286,9 +307,16 @@ function extractOpenAIText(result: any): string {
  * the model to treat RAG as a grounding constraint (refusing to answer when no docs matched).
  * Manual retrieval + prompt injection lets the model use its full knowledge supplemented by RAG.
  */
-async function queryRAG(userMessage: string): Promise<string> {
+async function queryRAG(userMessage: string, route: 'signedInChat' | 'guestChat' | 'vision'): Promise<string> {
   if (!RAG_ENABLED) {
     console.log('RAG disabled by RAG_ENABLED=false');
+    return '';
+  }
+
+  // Story A3: check the settings before signing in to Google. Only retrieval is skipped.
+  const missing = missingRagSettings(GOOGLE_SETTINGS);
+  if (missing.length) {
+    console.warn('RAG not configured; skipping', { route, missing });
     return '';
   }
 
@@ -450,9 +478,11 @@ async function gemmaChat(args: { messages: string[]; systemPrompt?: string; devi
   // Get the latest user message for RAG retrieval
   const latestUserMessage = [...messages].reverse().find(m => m.role === 'user')?.content || '';
 
+  const route = isAuthenticatedAppSyncRequest(event) ? 'signedInChat' : 'guestChat';
+
   // Query RAG corpus for relevant equipment profiles, recipes, etc.
   // RAG is optional context: cap it so the model calls keep their budget.
-  const ragContext = await withDeadline(queryRAG(latestUserMessage), RAG_TIMEOUT_MS, 'rag').catch(() => {
+  const ragContext = await withDeadline(queryRAG(latestUserMessage, route), RAG_TIMEOUT_MS, 'rag').catch(() => {
     console.warn(`RAG retrieval skipped after ${RAG_TIMEOUT_MS} ms`);
     return '';
   });
@@ -480,7 +510,6 @@ Use the above data in your response. Now follow the general instructions below.
   enrichedPrompt += `${EQUIPMENT_COMPARISON_RULES}\n\n`;
   enrichedPrompt += systemPrompt || '';
 
-  const route = isAuthenticatedAppSyncRequest(event) ? 'signedInChat' : 'guestChat';
   const config = await loadRouteConfig(route);
   const openAiMessages = [
     ...(enrichedPrompt ? [{ role: 'system', content: enrichedPrompt }] : []),
@@ -509,7 +538,7 @@ Use the above data in your response. Now follow the general instructions below.
         model: endpoint.modelId,
         messages: openAiMessages,
         max_tokens: maxOutputTokens,
-      }, context.remainingMs());
+      }, context.remainingMs(), context.secrets);
       const text = extractOpenAIText(result);
       if (!text) return null;
       return {
@@ -573,7 +602,7 @@ Use the above data in your response. Now follow the general instructions below.
       modelUsed: endpoint.modelId,
       providerUsed: endpoint.id,
     };
-  }, { elapsedBeforeMs: Date.now() - requestStartedAt });
+  }, { elapsedBeforeMs: Date.now() - requestStartedAt, prepare: prepareFor(route) });
 
   if (!outcome.ok) {
     console.error('All chat model endpoints failed', { route, reasons: outcome.reasons });
@@ -636,7 +665,7 @@ async function analyzeImageWithGemini(endpoint: ModelEndpoint, imageBase64: stri
  * Analyze an image with an OpenAI-style endpoint: Gemma 4 MaaS through Vertex,
  * or an openai-compatible URL with its key.
  */
-async function analyzeImageWithOpenAIStyle(endpoint: ModelEndpoint, imageBase64: string, prompt: string, timeoutMs: number): Promise<VisionResult> {
+async function analyzeImageWithOpenAIStyle(endpoint: ModelEndpoint, imageBase64: string, prompt: string, timeoutMs: number, secrets?: EndpointSecrets): Promise<VisionResult> {
   const messages = [
     {
       role: 'user',
@@ -666,7 +695,7 @@ async function analyzeImageWithOpenAIStyle(endpoint: ModelEndpoint, imageBase64:
         model: endpoint.modelId,
         max_tokens: 512,
         messages,
-      }, timeoutMs);
+      }, timeoutMs, secrets);
 
   return {
     analysis: extractOpenAIText(result) || 'Could not analyze image',
@@ -715,7 +744,7 @@ async function maybeEnhanceVisionWithRag(
 
   const ragQuery = buildVisionRagQuery(prompt, initialResult.analysis);
   const ragContext = await withDeadline(
-    queryRAG(ragQuery),
+    queryRAG(ragQuery, 'vision'),
     context.remainingMs() - VISION_DEADLINE_MARGIN_MS,
     'vision_rag_query',
   ).catch(() => '');
@@ -818,7 +847,7 @@ async function geminiVision(args: { imageBase64: string; prompt?: string }, requ
       });
     }
 
-    const primary = await analyzeImageWithOpenAIStyle(endpoint, imageBase64, primaryVisionPrompt, context.remainingMs() - VISION_DEADLINE_MARGIN_MS);
+    const primary = await analyzeImageWithOpenAIStyle(endpoint, imageBase64, primaryVisionPrompt, context.remainingMs() - VISION_DEADLINE_MARGIN_MS, context.secrets);
     if (hasVisionAnalysis(primary)) {
       if (useCompactPrimaryPrompt) {
         return {
@@ -831,7 +860,7 @@ async function geminiVision(args: { imageBase64: string; prompt?: string }, requ
       return maybeEnhanceVisionWithRag(
         primaryVisionPrompt,
         primary,
-        (enhancedPrompt, timeoutMs) => analyzeImageWithOpenAIStyle(endpoint, imageBase64, enhancedPrompt, timeoutMs),
+        (enhancedPrompt, timeoutMs) => analyzeImageWithOpenAIStyle(endpoint, imageBase64, enhancedPrompt, timeoutMs, context.secrets),
         context,
       );
     }
@@ -843,16 +872,16 @@ async function geminiVision(args: { imageBase64: string; prompt?: string }, requ
       originalPromptLength: prompt.length,
     });
     const compactPrompt = buildCompactVisionRetryPrompt(prompt);
-    const compact = await analyzeImageWithOpenAIStyle(endpoint, imageBase64, compactPrompt, context.remainingMs() - VISION_DEADLINE_MARGIN_MS);
+    const compact = await analyzeImageWithOpenAIStyle(endpoint, imageBase64, compactPrompt, context.remainingMs() - VISION_DEADLINE_MARGIN_MS, context.secrets);
     if (!hasVisionAnalysis(compact)) return null;
     context.note(`${endpoint.id}_empty_response_compact_retry`);
     return maybeEnhanceVisionWithRag(
       compactPrompt,
       compact,
-      (enhancedPrompt, timeoutMs) => analyzeImageWithOpenAIStyle(endpoint, imageBase64, enhancedPrompt, timeoutMs),
+      (enhancedPrompt, timeoutMs) => analyzeImageWithOpenAIStyle(endpoint, imageBase64, enhancedPrompt, timeoutMs, context.secrets),
       context,
     );
-  }, { elapsedBeforeMs: Date.now() - requestStartedAt });
+  }, { elapsedBeforeMs: Date.now() - requestStartedAt, prepare: prepareFor('vision') });
 
   if (!outcome.ok) {
     console.error('All vision model endpoints failed; returning non-throwing vision result', { reasons: outcome.reasons });
@@ -967,14 +996,14 @@ Return ONLY the JSON object, no markdown, no explanation.`;
     };
     const result: any = endpoint.type === 'vertex-openai'
       ? await callVertexOpenAI({ ...payload, stream: false }, context.remainingMs())
-      : await callOpenAICompatibleEndpoint(endpoint, payload, context.remainingMs());
+      : await callOpenAICompatibleEndpoint(endpoint, payload, context.remainingMs(), context.secrets);
     const text = extractOpenAIText(result);
     if (!text) return null;
     return {
       responseText: text,
       tokensUsed: result?.usage?.total_tokens || 0,
     };
-  }, { elapsedBeforeMs: Date.now() - requestStartedAt });
+  }, { elapsedBeforeMs: Date.now() - requestStartedAt, prepare: prepareFor('extraction') });
 
   // Every endpoint answered empty: parse as no fields, as before this change.
   const allEmpty = !outcome.ok && outcome.reasons.length > 0 && outcome.reasons.every((r) => r.endsWith('_empty_response'));

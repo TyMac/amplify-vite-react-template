@@ -200,7 +200,7 @@ async function main() {
   const placeholderResult = JSON.parse(await handler(authenticatedEvent()));
   assert.equal(placeholderResult.requestedProvider, "lumo");
   assert.equal(placeholderResult.fallbackUsed, true);
-  assert.equal(placeholderResult.fallbackReason, "lumo_missing_key");
+  assert.equal(placeholderResult.fallbackReason, "lumo_not_configured");
   assert.equal(placeholderResult.providerUsed, "gemma4");
   assert.equal(placeholderResult.response, "Gemma fallback reply");
   assert.equal(lumoCalls().length, 0);
@@ -215,7 +215,7 @@ async function main() {
   };
 
   const unresolvedSsmResult = JSON.parse(await handler(authenticatedEvent()));
-  assert.equal(unresolvedSsmResult.fallbackReason, "lumo_missing_key");
+  assert.equal(unresolvedSsmResult.fallbackReason, "lumo_not_configured");
   assert.equal(unresolvedSsmResult.providerUsed, "gemma4");
   assert.equal(lumoCalls().length, 0);
 
