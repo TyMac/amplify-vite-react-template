@@ -89,6 +89,15 @@ function isOpenAiStyleProvider(provider: string | undefined): boolean {
  * configured timeouts, but the router carries unused time forward, so a fast
  * Lumo failure still leaves most of the budget for Gemma 4, as before.
  */
+/**
+ * Story A5: the settings-table key of the "show the model name in chat"
+ * switch. It is not a route: it has no `endpoints`, and it is never in
+ * ROUTES, so route saves and their cross-route checks never see it.
+ */
+export const SHOW_MODEL_LABEL_KEY = 'showModelLabel';
+/** The switch's value when it has never been saved or can't be read. */
+export const SHOW_MODEL_LABEL_DEFAULT = true;
+
 /** The Gemini model used when no environment value names one (story A3). */
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 

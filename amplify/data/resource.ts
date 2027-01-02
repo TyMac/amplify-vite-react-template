@@ -504,6 +504,19 @@ const schema = a.schema({
     .authorization((allow) => [allow.groups(["admin"])])
     .handler(a.handler.function(modelAdmin)),
 
+  // Story A5: the "show the model name in chat" switch. One global setting,
+  // stored beside the routes; each change is audited. Chat and image
+  // responses carry the value, so there is no public read.
+  adminSetShowModelLabel: a
+    .mutation()
+    .arguments({
+      show: a.boolean().required(),
+      expectedVersion: a.integer().required(),
+    })
+    .returns(a.string())
+    .authorization((allow) => [allow.groups(["admin"])])
+    .handler(a.handler.function(modelAdmin)),
+
   // Test button (story A2): one small request to a saved OpenAI-compatible
   // endpoint. Runs in the chat Lambda, the only role that can read keys.
   // Returns only a status class and an error type.

@@ -19,6 +19,22 @@ export interface AiTextResult {
   modelLabel?: string;
   modelUsed?: string;
   providerUsed?: string;
+  /** Story A5: the admin switch. Undefined from an older backend. */
+  showModelLabel?: boolean;
+}
+
+/** Story A5: read the switch from a chat or image response. */
+export function readShowModelLabel(parsed: { showModelLabel?: unknown }): boolean | undefined {
+  return typeof parsed?.showModelLabel === "boolean" ? parsed.showModelLabel : undefined;
+}
+
+/**
+ * Story A5: whether to draw the model label under assistant bubbles. Only an
+ * explicit `false` from the latest response hides it; until a response says
+ * so (a saved chat just opened, or an older backend) labels show as before.
+ */
+export function shouldShowModelLabel(visitFlag: boolean | undefined): boolean {
+  return visitFlag !== false;
 }
 
 export function getModelDisplayLabel(metadata: { modelUsed?: unknown; providerUsed?: unknown }): string | undefined {
@@ -284,6 +300,7 @@ export async function analyzeImageWithGeminiResult(
       modelLabel: getModelDisplayLabel(parsed),
       modelUsed: parsed.modelUsed,
       providerUsed: parsed.providerUsed,
+      showModelLabel: readShowModelLabel(parsed),
     };
   } catch (error) {
     if (isGuestAiLimitError(error)) {
@@ -343,6 +360,7 @@ export async function chatWithGeminiResult(
       modelLabel: getModelDisplayLabel(parsed),
       modelUsed: parsed.modelUsed,
       providerUsed: parsed.providerUsed,
+      showModelLabel: readShowModelLabel(parsed),
     };
   } catch (error: unknown) {
     if (isGuestAiLimitError(error)) {

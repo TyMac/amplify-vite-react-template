@@ -8,6 +8,7 @@ import {
   type GoogleSettings,
   callOpenAICompatibleEndpoint,
   loadRouteConfig,
+  loadShowModelLabel,
   missingRagSettings,
   prepareEndpoint,
   runRoute,
@@ -616,6 +617,8 @@ Use the above data in your response. Now follow the general instructions below.
     fallbackReason: outcome.fallbackReason,
     latencyMs: Date.now() - startedAt,
     providerLatencyMs: outcome.providerLatencyMs,
+    // Story A5: the apps show the model name only when this is true.
+    showModelLabel: await loadShowModelLabel(),
   };
   logModelSelected('Chat', response);
   return JSON.stringify(response);
@@ -896,6 +899,7 @@ async function geminiVision(args: { imageBase64: string; prompt?: string }, requ
       fallbackReason: outcome.reasons.join(';'),
       latencyMs: Date.now() - startedAt,
       providerLatencyMs: 0,
+      showModelLabel: await loadShowModelLabel(),
     });
   }
 
@@ -906,6 +910,7 @@ async function geminiVision(args: { imageBase64: string; prompt?: string }, requ
     fallbackReason: outcome.fallbackReason,
     latencyMs: Date.now() - startedAt,
     providerLatencyMs: outcome.providerLatencyMs,
+    showModelLabel: await loadShowModelLabel(),
   };
   logModelSelected('Vision', response);
   return JSON.stringify(response);

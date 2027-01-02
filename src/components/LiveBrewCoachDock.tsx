@@ -18,6 +18,8 @@ interface LiveBrewCoachDockProps {
     systemPrompt?: string | null
   ) => Promise<string>;
   onAppendMessage: (message: ChatMessage) => Promise<void>;
+  /** Story A5: the switch from the image response, for the chat page's labels. */
+  onShowModelLabel?: (show: boolean) => void;
 }
 
 function getSpeechRecognitionCtor(): any {
@@ -75,6 +77,7 @@ export default function LiveBrewCoachDock({
   equipmentPrompt,
   onSendMessage,
   onAppendMessage,
+  onShowModelLabel,
 }: LiveBrewCoachDockProps) {
   const openKey = useMemo(
     () => `barista_live_coach_open:${sessionId ?? "global"}`,
@@ -248,6 +251,7 @@ export default function LiveBrewCoachDock({
         equipmentPrompt,
       });
       const analysis = await analyzeImageWithGeminiResult(base64, prompt);
+      if (typeof analysis.showModelLabel === "boolean") onShowModelLabel?.(analysis.showModelLabel);
 
       const userNote = makeMessage("user", "Shared a brew setup photo for live coaching.");
       const assistantNote = {

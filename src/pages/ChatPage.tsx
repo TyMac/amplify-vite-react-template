@@ -10,6 +10,7 @@ import {
 } from "../services/chatStorage";
 import {
   chatWithGeminiResult,
+  shouldShowModelLabel,
   BARISTA_SYSTEM_PROMPT,
   GUEST_AI_LIMIT_MESSAGE,
   isGuestAiLimitError,
@@ -82,6 +83,8 @@ export default function ChatPage() {
 
   const [session, setSession] = useState<ChatSession | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  // Story A5: the admin switch, from the latest chat or image response this visit.
+  const [showModelLabels, setShowModelLabels] = useState<boolean | undefined>(undefined);
   const [tags, setTags] = useState<string[]>([]);
   const [showTagEditor, setShowTagEditor] = useState(false);
   const [input, setInput] = useState("");
@@ -424,6 +427,7 @@ export default function ChatPage() {
         systemPromptOverride ?? equipmentPrompt ?? undefined
       );
 
+      if (typeof response.showModelLabel === "boolean") setShowModelLabels(response.showModelLabel);
       const assistantMsg: ChatMessage = {
         id: (Date.now() + 1).toString(),
         role: "assistant",
@@ -672,7 +676,7 @@ export default function ChatPage() {
             {messages.map((msg) => {
               const timeLabel = new Date(msg.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
               const isUser = msg.role === "user";
-              const modelLabel = !isUser ? msg.modelLabel : undefined;
+              const modelLabel = !isUser && shouldShowModelLabel(showModelLabels) ? msg.modelLabel : undefined;
               return (
               <div
                 key={msg.id}
@@ -816,6 +820,7 @@ export default function ChatPage() {
         equipmentPrompt={equipmentPrompt}
         onSendMessage={sendChatMessage}
         onAppendMessage={appendMessageToSession}
+        onShowModelLabel={setShowModelLabels}
       />
 
       {/* Rename modal (for header click rename) */}
