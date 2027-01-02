@@ -28,8 +28,8 @@ export const geminiApi = defineFunction({
     GEMINI_FALLBACK_LOCATIONS: "global",
     GEMINI_CHAT_FALLBACK_LOCATIONS: "global",
     GEMINI_VISION_FALLBACK_LOCATIONS: "global",
-    // RAG stays in us-south1. Set here (story A3) with the same values the
-    // handler's fall-backs hold, so those fall-backs can be removed later.
+    // RAG stays in us-south1. Since story A3 the handler has no built-in
+    // Google values: every one it uses is set here.
     RAG_LOCATION: "us-south1",
     RAG_CORPUS:
       "projects/deductive-jet-464913-p8/locations/us-south1/ragCorpora/4611686018427387904",

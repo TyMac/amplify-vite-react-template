@@ -11,6 +11,8 @@ backend:
         - npx tsx scripts/test-model-routing.ts
         - npx tsx scripts/test-endpoint-readiness.ts
         - npx tsx scripts/test-model-label-switch.ts
+        - npx tsx scripts/test-handler-unset-settings.ts
+        - npx tsx scripts/test-handler-unset-locations.ts
         - npx tsx scripts/test-endpoint-safety.ts
         - npx tsx scripts/test-lumo-chat-routing.ts
         - npx ampx pipeline-deploy --branch $AWS_BRANCH --app-id $AWS_APP_ID

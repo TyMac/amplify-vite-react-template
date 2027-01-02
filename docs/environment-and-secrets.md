@@ -73,8 +73,8 @@ Defined in `amplify/function/gemini-api/resource.ts`; details and routing behavi
 | `OPENAI_COMPAT_PROVIDER_LABEL` | Metadata label returned to UI |
 | `OPENAI_COMPAT_API_KEY` / `OPENAI_API_KEY` | Optional bearer token for external OpenAI-compatible endpoints. Current Vertex Gemma 4 chat does not declare or use this secret. |
 | `RAG_ENABLED` | Set `false` to skip Vertex RAG retrieval |
-| `RAG_LOCATION` | RAG retrieval location, currently `us-south1` if set or defaulted |
-| `RAG_CORPUS` | Full Vertex RAG corpus resource path if overriding handler default |
+| `RAG_LOCATION` | RAG retrieval location, currently `us-south1`. Required from the environment; retrieval is skipped when it or `RAG_CORPUS` is unset |
+| `RAG_CORPUS` | Full Vertex RAG corpus resource path. Required from the environment (no handler default); retrieval is skipped when it is unset |
 | `GEMMA4_CHAT_TIMEOUT_MS` | Max time to wait for OpenAI-compatible chat before fallback |
 | `GEMMA4_VISION_TIMEOUT_MS` | Max time to wait for OpenAI-compatible vision before fallback |
 | `STORAGE_BUCKET_NAME` | Added in `amplify/backend.ts` from Amplify-managed S3 bucket name |
