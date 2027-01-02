@@ -106,6 +106,7 @@ let tableReadError: Error | null = null;
 let beforeSave: (() => void) | null = null;
 let putSecretError: Error | null = null;
 let tableReads = 0;
+let showModelLabelItem: any = null;
 
 const store = {
   async getRoutes() {
@@ -124,6 +125,17 @@ const store = {
       throw new VersionConflictError();
     }
     table.set(route, { ...item });
+    audit.push(entry);
+  },
+  async getShowModelLabel() {
+    return showModelLabelItem ? { ...showModelLabelItem } : null;
+  },
+  async saveShowModelLabel(item: any, expectedVersion: number, entry: any) {
+    if ((showModelLabelItem?.version ?? 0) !== expectedVersion) {
+      const { VersionConflictError } = await import("../amplify/function/model-admin/handler.ts");
+      throw new VersionConflictError();
+    }
+    showModelLabelItem = { ...item };
     audit.push(entry);
   },
   async appendAudit(entry: any) {

@@ -31,6 +31,8 @@ import {
   SECRET_KINDS,
   type SecretKind,
   secretParameterName,
+  SHOW_MODEL_LABEL_DEFAULT,
+  SHOW_MODEL_LABEL_KEY,
   summarizeOrder,
   validateRouteEndpoints,
   wrapBoundSecret,
@@ -53,12 +55,24 @@ export type AuditEntry = {
   changedAt: string;
   actorSub: string;
   actorEmail: string;
-  action: 'save_route' | 'set_secret' | 'clear_secret' | 'set_secret_failed' | 'clear_secret_failed';
+  action: 'save_route' | 'set_secret' | 'clear_secret' | 'set_secret_failed' | 'clear_secret_failed' | 'set_show_model_label';
   route?: string;
   oldOrder?: string;
   newOrder?: string;
   endpointId?: string;
   secretKind?: string;
+  /** set_show_model_label only: "true" or "false". */
+  oldValue?: string;
+  newValue?: string;
+};
+
+/** Story A5: the stored switch. A missing item is the default, version 0. */
+export type StoredShowModelLabel = {
+  showModelLabel: boolean;
+  version: number;
+  updatedAt?: string;
+  updatedBy?: string;
+  updatedByEmail?: string;
 };
 
 export type RouteVersion = { route: RouteName; version: number; exists: boolean };
@@ -73,6 +87,14 @@ export interface AdminStore {
    * (the cross-route id check depends on them). Throws VersionConflictError.
    */
   saveRoute(route: RouteName, item: StoredRoute, expectedVersion: number, audit: AuditEntry, others: RouteVersion[]): Promise<void>;
+  /** Story A5: the switch item, or null when it has never been saved. */
+  getShowModelLabel(): Promise<StoredShowModelLabel | null>;
+  /**
+   * Write the switch and its audit entry together, on condition that the
+   * switch is still at expectedVersion. Never checks or writes a route.
+   * Throws VersionConflictError.
+   */
+  saveShowModelLabel(item: StoredShowModelLabel, expectedVersion: number, audit: AuditEntry): Promise<void>;
   appendAudit(entry: AuditEntry): Promise<void>;
   listAudit(limit: number, nextToken?: string): Promise<{ items: AuditEntry[]; nextToken?: string }>;
   putSecret(name: string, value: string, description: string): Promise<void>;
@@ -179,6 +201,48 @@ export function buildSaveTransactItems(
   ];
 }
 
+/**
+ * Story A5: the switch Put (same version rule as a route save) and its audit
+ * Put. No ConditionCheck on any route, and none on this key itself.
+ */
+export function buildShowModelLabelTransactItems(
+  configTable: string,
+  auditTable: string,
+  item: StoredShowModelLabel,
+  expectedVersion: number,
+  audit: AuditEntry,
+) {
+  return [
+    {
+      Put: {
+        TableName: configTable,
+        Item: {
+          route: { S: SHOW_MODEL_LABEL_KEY },
+          showModelLabel: { BOOL: item.showModelLabel },
+          version: { N: String(item.version) },
+          updatedAt: { S: item.updatedAt || '' },
+          updatedBy: { S: item.updatedBy || '' },
+          updatedByEmail: { S: item.updatedByEmail || '' },
+        },
+        ConditionExpression: expectedVersion === 0
+          ? 'attribute_not_exists(#route) OR #version = :expected'
+          : '#version = :expected',
+        ExpressionAttributeNames: (expectedVersion === 0
+          ? { '#route': 'route', '#version': 'version' }
+          : { '#version': 'version' }) as Record<string, string>,
+        ExpressionAttributeValues: { ':expected': { N: String(expectedVersion) } },
+      },
+    },
+    {
+      Put: {
+        TableName: auditTable,
+        Item: auditToItem(audit),
+        ConditionExpression: 'attribute_not_exists(sk)',
+      },
+    },
+  ];
+}
+
 function auditToItem(entry: AuditEntry) {
   const item: Record<string, { S: string }> = {};
   for (const [key, value] of Object.entries(entry)) {
@@ -233,6 +297,39 @@ function createAwsStore(): AdminStore {
       try {
         await client.send(new sdk.TransactWriteItemsCommand({
           TransactItems: buildSaveTransactItems(configTable, auditTable, route, item, expectedVersion, audit, others),
+        }));
+      } catch (error) {
+        const name = errorName(error);
+        if (name === 'TransactionCanceledException' || name === 'ConditionalCheckFailedException') {
+          throw new VersionConflictError();
+        }
+        throw error;
+      }
+    },
+
+    async getShowModelLabel() {
+      const { client, sdk } = await dynamo();
+      const response = await client.send(new sdk.GetItemCommand({
+        TableName: configTable,
+        Key: { route: { S: SHOW_MODEL_LABEL_KEY } },
+        ConsistentRead: true,
+      }));
+      const item = response.Item;
+      if (!item || typeof item.showModelLabel?.BOOL !== 'boolean') return null;
+      return {
+        showModelLabel: item.showModelLabel.BOOL,
+        version: Number(item.version?.N || 0),
+        updatedAt: item.updatedAt?.S || undefined,
+        updatedBy: item.updatedBy?.S || undefined,
+        updatedByEmail: item.updatedByEmail?.S || undefined,
+      };
+    },
+
+    async saveShowModelLabel(item, expectedVersion, audit) {
+      const { client, sdk } = await dynamo();
+      try {
+        await client.send(new sdk.TransactWriteItemsCommand({
+          TransactItems: buildShowModelLabelTransactItems(configTable, auditTable, item, expectedVersion, audit),
         }));
       } catch (error) {
         const name = errorName(error);
@@ -442,6 +539,7 @@ async function getRouting() {
   return {
     routes,
     secrets,
+    showModelLabel: await currentShowModelLabel(),
     limits: {
       appSyncTimeoutMs: APPSYNC_RESOLVER_TIMEOUT_MS,
       minTimeoutMs: MIN_ENDPOINT_TIMEOUT_MS,
@@ -451,6 +549,58 @@ async function getRouting() {
       testButtonEnabled: true,
     },
   };
+}
+
+/** Story A5: the switch as the admin page shows it. */
+async function currentShowModelLabel() {
+  const stored = await store().getShowModelLabel();
+  if (!stored) return { value: SHOW_MODEL_LABEL_DEFAULT, version: 0, saved: false };
+  return {
+    value: stored.showModelLabel,
+    version: stored.version,
+    saved: true,
+    updatedAt: stored.updatedAt ?? null,
+    updatedBy: stored.updatedBy ?? null,
+    updatedByEmail: stored.updatedByEmail ?? null,
+  };
+}
+
+async function setShowModelLabel(args: Record<string, unknown>, actor: Actor) {
+  if (typeof args.show !== 'boolean') throw new AdminError('show must be true or false');
+  const show = args.show;
+  const expectedVersion = Number(args.expectedVersion);
+  if (!Number.isInteger(expectedVersion) || expectedVersion < 0) throw new AdminError('expectedVersion must be a whole number');
+
+  const current = await currentShowModelLabel();
+  const conflict = 'Someone else changed this switch. Reload and try again.';
+  if (current.version !== expectedVersion) throw new AdminError(conflict);
+
+  const changedAt = nowIso();
+  const item: StoredShowModelLabel = {
+    showModelLabel: show,
+    version: expectedVersion + 1,
+    updatedAt: changedAt,
+    updatedBy: actor.sub,
+    updatedByEmail: actor.email,
+  };
+  const audit: AuditEntry = {
+    scope: AUDIT_SCOPE,
+    sk: `${changedAt}#${randomUUID()}`,
+    changedAt,
+    actorSub: actor.sub,
+    actorEmail: actor.email,
+    action: 'set_show_model_label',
+    oldValue: String(current.value),
+    newValue: String(show),
+  };
+  try {
+    await store().saveShowModelLabel(item, expectedVersion, audit);
+  } catch (error) {
+    if (error instanceof VersionConflictError) throw new AdminError(conflict);
+    throw error;
+  }
+  console.info('Model label switch saved', { version: item.version, actorSub: actor.sub });
+  return { value: show, version: item.version, saved: true, updatedAt: changedAt, updatedBy: actor.sub, updatedByEmail: actor.email };
 }
 
 async function saveRoute(args: Record<string, unknown>, actor: Actor) {
@@ -659,6 +809,8 @@ async function listAudit(args: Record<string, unknown>) {
       secretKind: entry.secretKind,
       oldOrder: entry.oldOrder ? JSON.parse(entry.oldOrder) : undefined,
       newOrder: entry.newOrder ? JSON.parse(entry.newOrder) : undefined,
+      oldValue: entry.oldValue,
+      newValue: entry.newValue,
     })),
     nextToken: page.nextToken ?? null,
   };
@@ -697,6 +849,8 @@ export async function handler(event: AppSyncAdminEvent) {
         return JSON.stringify(await setSecret(args, actor));
       case 'adminClearEndpointSecret':
         return JSON.stringify(await clearSecret(args, actor));
+      case 'adminSetShowModelLabel':
+        return JSON.stringify(await setShowModelLabel(args, actor));
       case 'adminListModelRoutingAudit':
         return JSON.stringify(await listAudit(args));
       default:

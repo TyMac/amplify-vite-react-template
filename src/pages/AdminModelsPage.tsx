@@ -44,9 +44,19 @@ interface SecretStatus {
   legacySecret?: string;
 }
 
+/** Story A5: the "show the model name in chat" switch. */
+interface ShowModelLabelSetting {
+  value: boolean;
+  version: number;
+  saved: boolean;
+  updatedAt?: string | null;
+  updatedByEmail?: string | null;
+}
+
 interface Routing {
   routes: Route[];
   secrets: Record<string, Record<SecretKind, SecretStatus>>;
+  showModelLabel?: ShowModelLabelSetting;
   limits: {
     appSyncTimeoutMs: number;
     minTimeoutMs: number;
@@ -67,6 +77,8 @@ interface AuditItem {
   secretKind?: string;
   oldOrder?: Array<{ id: string; enabled: boolean }>;
   newOrder?: Array<{ id: string; enabled: boolean }>;
+  oldValue?: string;
+  newValue?: string;
 }
 
 const TYPE_LABELS: Record<EndpointType, string> = {
@@ -158,6 +170,16 @@ export default function AdminModelsPage() {
       )}
 
       {loading && !routing && <div className="text-sm text-base-content/60">Loading…</div>}
+
+      {routing?.showModelLabel && (
+        <ShowModelLabelSwitch
+          setting={routing.showModelLabel}
+          onDone={async (text, ok) => {
+            setMessage({ kind: ok ? "ok" : "error", text });
+            if (ok) await load();
+          }}
+        />
+      )}
 
       {routing?.routes.map((route) => (
         <RouteEditor
@@ -615,6 +637,48 @@ function SecretRow(props: {
   );
 }
 
+function ShowModelLabelSwitch(props: { setting: ShowModelLabelSetting; onDone: (text: string, ok: boolean) => Promise<void> }) {
+  const { setting } = props;
+  const [busy, setBusy] = useState(false);
+
+  async function toggle(show: boolean) {
+    setBusy(true);
+    try {
+      const result = await client.mutations.adminSetShowModelLabel({ show, expectedVersion: setting.version });
+      const saved = parseJson<ShowModelLabelSetting>(result.data);
+      if (!saved) throw new Error(errorText(result, "The switch was not saved."));
+      await props.onDone(show ? "The model name now shows in chat." : "The model name is now hidden in chat.", true);
+    } catch (error) {
+      await props.onDone(error instanceof Error ? error.message : "The switch was not saved.", false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="card bg-base-100 border border-base-200 shadow-sm">
+      <div className="card-body p-4 sm:p-5 gap-2">
+        <label className="flex items-center gap-3 cursor-pointer">
+          <input
+            type="checkbox"
+            className="toggle toggle-primary"
+            checked={setting.value}
+            disabled={busy}
+            onChange={(event) => void toggle(event.target.checked)}
+          />
+          <span className="font-medium">Show the model name in chat</span>
+        </label>
+        <p className="text-sm text-base-content/60">
+          {setting.saved
+            ? `${setting.value ? "On" : "Off"}, changed ${setting.updatedAt ? new Date(setting.updatedAt).toLocaleString() : ""}${setting.updatedByEmail ? ` by ${setting.updatedByEmail}` : ""}.`
+            : "On (default), not changed yet."}{" "}
+          The apps follow it from their next answer, within about a minute.
+        </p>
+      </div>
+    </section>
+  );
+}
+
 function AuditPanel(props: { items: AuditItem[] }) {
   return (
     <section className="card bg-base-100 border border-base-200 shadow-sm">
@@ -626,7 +690,11 @@ function AuditPanel(props: { items: AuditItem[] }) {
             <li key={`${item.changedAt}-${item.action}-${item.route ?? item.endpointId}`}>
               <span className="text-base-content/60">{new Date(item.changedAt).toLocaleString()}</span>{" "}
               <span className="font-medium">{item.actorEmail || item.actorSub}</span>{" "}
-              {item.action === "save_route" ? (
+              {item.action === "set_show_model_label" ? (
+                <>
+                  turned the model name in chat {item.newValue === "true" ? "on" : "off"} (was {item.oldValue === "true" ? "on" : "off"})
+                </>
+              ) : item.action === "save_route" ? (
                 <>
                   changed <span className="font-medium">{item.route}</span>:{" "}
                   {item.oldOrder?.filter((e) => e.enabled).map((e) => e.id).join(" → ")} ⇒{" "}

@@ -23,6 +23,8 @@ import {
   type RouteName,
   type SecretKind,
   secretParameterName,
+  SHOW_MODEL_LABEL_DEFAULT,
+  SHOW_MODEL_LABEL_KEY,
   validateRouteEndpoints,
 } from '../shared/modelRouting';
 import { EndpointSafetyError, safePostJson, statusClass } from '../shared/endpointSafety';
@@ -52,6 +54,8 @@ export type RouteItem = {
 type RouterDeps = {
   getRouteItem?: (tableName: string, route: RouteName, options?: { consistent?: boolean }) => Promise<RouteItem | null>;
   getSecrets?: (names: string[]) => Promise<Record<string, string>>;
+  /** Story A5: the switch item's value, or null when it has never been saved. */
+  getShowModelLabel?: (tableName: string) => Promise<boolean | null>;
   now?: () => number;
 };
 
@@ -59,10 +63,13 @@ let deps: RouterDeps = {};
 const routeCache = new Map<RouteName, { at: number; ttl: number; config: RouteConfig }>();
 const secretCache = new Map<string, { at: number; value: string }>();
 
+let showModelLabelCache: { at: number; ttl: number; value: boolean } | null = null;
+
 export function setModelRouterDepsForTests(next: RouterDeps): void {
   deps = next;
   routeCache.clear();
   secretCache.clear();
+  showModelLabelCache = null;
 }
 
 function now(): number {
@@ -100,6 +107,46 @@ async function defaultGetSecrets(names: string[]): Promise<Record<string, string
     if (parameter.Name && typeof parameter.Value === 'string') values[parameter.Name] = parameter.Value;
   }
   return values;
+}
+
+async function defaultGetShowModelLabel(tableName: string): Promise<boolean | null> {
+  const { DynamoDBClient, GetItemCommand } = await import('@aws-sdk/client-dynamodb');
+  if (!dynamoClient) dynamoClient = new DynamoDBClient({});
+  const response = await (dynamoClient as InstanceType<typeof DynamoDBClient>).send(new GetItemCommand({
+    TableName: tableName,
+    Key: { route: { S: SHOW_MODEL_LABEL_KEY } },
+  }));
+  const value = response.Item?.showModelLabel?.BOOL;
+  return typeof value === 'boolean' ? value : null;
+}
+
+/**
+ * Story A5: whether the apps show which model answered. One GetItem when the
+ * cache is refilled (about once a minute, like the routes), never per
+ * request. Missing or unreadable means the default (on).
+ */
+export async function loadShowModelLabel(): Promise<boolean> {
+  const tableName = String(process.env.MODEL_ROUTING_TABLE_NAME || '').trim();
+  if (!tableName) return SHOW_MODEL_LABEL_DEFAULT;
+  if (showModelLabelCache && now() - showModelLabelCache.at < showModelLabelCache.ttl) return showModelLabelCache.value;
+
+  let value = SHOW_MODEL_LABEL_DEFAULT;
+  let ttl = ROUTE_CACHE_TTL_MS;
+  try {
+    const stored = await (deps.getShowModelLabel || defaultGetShowModelLabel)(tableName);
+    if (stored === null) {
+      console.info('Model label switch not saved; using the default');
+    } else {
+      value = stored;
+    }
+  } catch (error) {
+    console.error('Model label switch could not be read; using the default', {
+      errorName: error instanceof Error ? error.name : 'unknown',
+    });
+    ttl = ROUTE_ERROR_CACHE_TTL_MS;
+  }
+  showModelLabelCache = { at: now(), ttl, value };
+  return value;
 }
 
 function seedConfig(route: RouteName): RouteConfig {
