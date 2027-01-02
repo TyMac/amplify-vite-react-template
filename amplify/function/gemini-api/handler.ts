@@ -44,8 +44,10 @@ const GEMINI_CHAT_FALLBACK_MODELS = (process.env.GEMINI_CHAT_FALLBACK_MODELS || 
   .split(',')
   .map((model) => model.trim())
   .filter((model, index, models) => model && models.indexOf(model) === index);
-// gemini-3.5-flash-lite is served at `global`, not us-central1 or us-south1 (story A3).
-const GEMINI_FALLBACK_LOCATIONS = (process.env.GEMINI_FALLBACK_LOCATIONS || 'global')
+// gemini-3.5-flash-lite is served at `global`, not us-central1 or us-south1;
+// resource.ts sets all three lists to `global`. No built-in default (story A3):
+// an unset list is empty, and readiness skips Gemini as not configured.
+const GEMINI_FALLBACK_LOCATIONS = env('GEMINI_FALLBACK_LOCATIONS')
   .split(',')
   .map((location) => location.trim())
   .filter((location, index, locations) => location && locations.indexOf(location) === index);
