@@ -11,6 +11,9 @@ import assert from "node:assert/strict";
 import { GoogleAuth } from "google-auth-library";
 import { modelRoutingSeedEnvironment } from "../amplify/function/shared/seedEnvironment.ts";
 import { installFetchTransport } from "./helpers/fetch-transport.ts";
+import { applyTestGoogleEnvironment } from "./helpers/test-google-env.ts";
+
+applyTestGoogleEnvironment();
 
 for (const [key, value] of Object.entries(modelRoutingSeedEnvironment)) process.env[key] = value;
 process.env.RAG_ENABLED = "false";

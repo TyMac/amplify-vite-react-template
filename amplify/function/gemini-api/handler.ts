@@ -19,16 +19,19 @@ import {
 // Declare process global for TypeScript
 declare const process: { env: Record<string, string | undefined> };
 
-// GCP Configuration from environment
-const GCP_PROJECT_ID = process.env.GCP_PROJECT_ID || 'deductive-jet-464913-p8';
-const GCP_PROJECT_NUMBER = process.env.GCP_PROJECT_NUMBER || '720226322251';
-const WORKLOAD_POOL_ID = process.env.WORKLOAD_POOL_ID || 'aws-barista';
-const WORKLOAD_PROVIDER_ID = process.env.WORKLOAD_PROVIDER_ID || 'aws-lambda';
-const SERVICE_ACCOUNT_EMAIL = process.env.SERVICE_ACCOUNT_EMAIL || 'barista-vertex-ai@deductive-jet-464913-p8.iam.gserviceaccount.com';
-const VERTEX_LOCATION = process.env.VERTEX_LOCATION || 'us-south1';
-const VERTEX_OPENAI_LOCATION = process.env.VERTEX_OPENAI_LOCATION || 'global';
-const RAG_LOCATION = process.env.RAG_LOCATION || 'us-south1';
-const RAG_CORPUS = process.env.RAG_CORPUS || 'projects/deductive-jet-464913-p8/locations/us-south1/ragCorpora/4611686018427387904';
+// GCP configuration, from the environment only (story A3: no built-in
+// project values). resource.ts sets them; a missing one makes the readiness
+// step skip the Google endpoints, or RAG, that need it.
+const env = (name: string) => String(process.env[name] || '').trim();
+const GCP_PROJECT_ID = env('GCP_PROJECT_ID');
+const GCP_PROJECT_NUMBER = env('GCP_PROJECT_NUMBER');
+const WORKLOAD_POOL_ID = env('WORKLOAD_POOL_ID');
+const WORKLOAD_PROVIDER_ID = env('WORKLOAD_PROVIDER_ID');
+const SERVICE_ACCOUNT_EMAIL = env('SERVICE_ACCOUNT_EMAIL');
+const VERTEX_LOCATION = env('VERTEX_LOCATION');
+const VERTEX_OPENAI_LOCATION = env('VERTEX_OPENAI_LOCATION');
+const RAG_LOCATION = env('RAG_LOCATION');
+const RAG_CORPUS = env('RAG_CORPUS');
 // Model order, model IDs and timeouts per route come from the admin settings
 // (see modelRouter.ts and ../shared/modelRouting.ts). The environment values
 // below only seed those settings and set Vertex locations.

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { GoogleAuth } from "google-auth-library";
 import { installFetchTransport } from "./helpers/fetch-transport.ts";
+import { applyTestGoogleEnvironment } from "./helpers/test-google-env.ts";
+
+applyTestGoogleEnvironment();
 
 process.env.CHAT_MODEL_PROVIDER = "gemma4";
 process.env.VISION_MODEL_PROVIDER = "gemma4";
