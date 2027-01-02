@@ -34,10 +34,14 @@ const VALUES = {
 const KEY = "fake-readiness-key-not-real-0123456789-QRST";
 
 const logLines: string[] = [];
+/** Every line of the whole run, never cleared: checked for values at the end. */
+const allLogLines: string[] = [];
 for (const level of ["log", "info", "warn", "error"] as const) {
   const original = console[level].bind(console);
   console[level] = (...args: unknown[]) => {
-    logLines.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+    const line = args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ");
+    logLines.push(line);
+    allLogLines.push(line);
     if (process.env.TEST_VERBOSE) original(...args);
   };
 }
@@ -298,7 +302,8 @@ async function main() {
   assert.equal(logLines.filter((l) => l.startsWith("Model endpoint not configured; skipping")).length, 4, "one skip line per request");
 
   /* ===== 7. No setting value, URL or key in any log line ===== */
-  const everything = logLines.join("\n");
+  const everything = allLogLines.join("\n");
+  assert.ok(allLogLines.some((l) => l.includes('"endpointId":"nokey","endpointType":"openai-compatible"')), "the whole run's lines are checked, including section 3");
   for (const value of [...Object.values(VALUES), KEY, "cf-id-value", "cf-secret-value", "legacy-lumo-key-0000", url]) {
     assert.ok(!everything.includes(value), `a log line holds a value: ${value.slice(0, 12)}...`);
   }

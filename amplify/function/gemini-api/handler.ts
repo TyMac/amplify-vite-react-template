@@ -307,7 +307,7 @@ function extractOpenAIText(result: any): string {
  * the model to treat RAG as a grounding constraint (refusing to answer when no docs matched).
  * Manual retrieval + prompt injection lets the model use its full knowledge supplemented by RAG.
  */
-async function queryRAG(userMessage: string, route: 'chat' | 'vision'): Promise<string> {
+async function queryRAG(userMessage: string, route: 'signedInChat' | 'guestChat' | 'vision'): Promise<string> {
   if (!RAG_ENABLED) {
     console.log('RAG disabled by RAG_ENABLED=false');
     return '';
@@ -478,9 +478,11 @@ async function gemmaChat(args: { messages: string[]; systemPrompt?: string; devi
   // Get the latest user message for RAG retrieval
   const latestUserMessage = [...messages].reverse().find(m => m.role === 'user')?.content || '';
 
+  const route = isAuthenticatedAppSyncRequest(event) ? 'signedInChat' : 'guestChat';
+
   // Query RAG corpus for relevant equipment profiles, recipes, etc.
   // RAG is optional context: cap it so the model calls keep their budget.
-  const ragContext = await withDeadline(queryRAG(latestUserMessage, 'chat'), RAG_TIMEOUT_MS, 'rag').catch(() => {
+  const ragContext = await withDeadline(queryRAG(latestUserMessage, route), RAG_TIMEOUT_MS, 'rag').catch(() => {
     console.warn(`RAG retrieval skipped after ${RAG_TIMEOUT_MS} ms`);
     return '';
   });
@@ -508,7 +510,6 @@ Use the above data in your response. Now follow the general instructions below.
   enrichedPrompt += `${EQUIPMENT_COMPARISON_RULES}\n\n`;
   enrichedPrompt += systemPrompt || '';
 
-  const route = isAuthenticatedAppSyncRequest(event) ? 'signedInChat' : 'guestChat';
   const config = await loadRouteConfig(route);
   const openAiMessages = [
     ...(enrichedPrompt ? [{ role: 'system', content: enrichedPrompt }] : []),
