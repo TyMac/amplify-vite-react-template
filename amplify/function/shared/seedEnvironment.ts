@@ -19,7 +19,8 @@ export const modelRoutingSeedEnvironment = {
   // Vertex AI Gemma 4 MaaS chat with RAG can exceed 8s; match the vision budget.
   GEMMA4_CHAT_TIMEOUT_MS: "20000",
   GEMMA4_VISION_TIMEOUT_MS: "20000",
-  GEMINI_FALLBACK_MODEL: "gemini-2.5-flash-lite",
-  GEMINI_CHAT_FALLBACK_MODELS: "gemini-2.5-flash-lite",
-  GEMINI_VISION_FALLBACK_MODEL: "gemini-2.5-flash-lite",
+  // gemini-2.5-flash-lite was retired on 2026-10-20 (story A3).
+  GEMINI_FALLBACK_MODEL: "gemini-3.5-flash-lite",
+  GEMINI_CHAT_FALLBACK_MODELS: "gemini-3.5-flash-lite",
+  GEMINI_VISION_FALLBACK_MODEL: "gemini-3.5-flash-lite",
 } as const;

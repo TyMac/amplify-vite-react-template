@@ -10,6 +10,9 @@
  * - Tries enabled endpoints in order. Each endpoint gets a deadline at the
  *   running sum of the timeouts so far, so time an earlier endpoint didn't use
  *   carries forward, and the whole route stays under the sum of its timeouts.
+ * - Before calling an endpoint, checks that its settings are set (story A3).
+ *   One that isn't ready is skipped as `<id>_not_configured`, with one
+ *   names-only CloudWatch warning, and is never called.
  */
 import {
   buildSeedRoutes,
@@ -120,6 +123,7 @@ export async function loadRouteConfig(route: RouteName): Promise<RouteConfig> {
       const seed = buildSeedRoutes(process.env)[route];
       const validation = validateRouteEndpoints(route, JSON.parse(item.endpoints), { seedEndpoints: seed });
       if (validation.ok) {
+        logRetiredModelsReplaced(route, validation.replacedRetiredModels);
         config = {
           route,
           endpoints: validation.endpoints,
@@ -145,6 +149,11 @@ export async function loadRouteConfig(route: RouteName): Promise<RouteConfig> {
 
   routeCache.set(route, { at: now(), ttl, config });
   return config;
+}
+
+function logRetiredModelsReplaced(route: RouteName, endpointIds: string[]): void {
+  if (endpointIds.length === 0) return;
+  console.warn('Saved route uses a retired model; using its replacement', { route, endpointIds });
 }
 
 export class SettingsReadError extends Error {
@@ -177,6 +186,7 @@ export async function loadRouteConfigStrict(route: RouteName): Promise<RouteConf
   }
   const validation = validateRouteEndpoints(route, raw, { seedEndpoints: buildSeedRoutes(process.env)[route] });
   if (!validation.ok) throw new SettingsReadError('settings_invalid');
+  logRetiredModelsReplaced(route, validation.replacedRetiredModels);
   return { route, endpoints: validation.endpoints, version: Number(item.version || 0), source: 'table', updatedAt: item.updatedAt, updatedBy: item.updatedBy };
 }
 
@@ -329,7 +339,96 @@ export type AttemptContext = {
   remainingMs: () => number;
   /** Record a note (for example a compact retry) without counting it as a fallback. */
   note: (text: string) => void;
+  /** An openai-compatible endpoint's keys, resolved once by the readiness step. */
+  secrets?: EndpointSecrets;
 };
+
+/* ------------------------------------------------------------------ */
+/* Readiness (story A3)                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The Google settings the chat Lambda uses, by environment name. Values stay
+ * here; only the names of missing ones are ever logged.
+ */
+export type GoogleSettings = {
+  GCP_PROJECT_ID: string;
+  GCP_PROJECT_NUMBER: string;
+  WORKLOAD_POOL_ID: string;
+  WORKLOAD_PROVIDER_ID: string;
+  SERVICE_ACCOUNT_EMAIL: string;
+  VERTEX_OPENAI_LOCATION: string;
+  GEMINI_CHAT_FALLBACK_LOCATIONS: string[];
+  GEMINI_VISION_FALLBACK_LOCATIONS: string[];
+  RAG_LOCATION: string;
+  RAG_CORPUS: string;
+};
+
+const GOOGLE_IDENTITY_SETTINGS = [
+  'GCP_PROJECT_ID',
+  'GCP_PROJECT_NUMBER',
+  'WORKLOAD_POOL_ID',
+  'WORKLOAD_PROVIDER_ID',
+  'SERVICE_ACCOUNT_EMAIL',
+] as const;
+
+/** Unset, blank, or an unresolved `<placeholder>` all count as not set. */
+export function isSettingSet(value: string | undefined): boolean {
+  const trimmed = String(value ?? '').trim();
+  return trimmed.length > 0 && !/^<.*>$/.test(trimmed);
+}
+
+export type EndpointReadiness =
+  | { ready: true; secrets?: EndpointSecrets }
+  | { ready: false; missing: string[]; keyBoundToAnotherUrl?: boolean };
+
+/** Names of the settings a Vertex endpoint on this route needs but doesn't have. */
+export function missingVertexSettings(route: RouteName, endpoint: ModelEndpoint, google: GoogleSettings): string[] {
+  const missing: string[] = GOOGLE_IDENTITY_SETTINGS.filter((name) => !isSettingSet(google[name]));
+  if (!isSettingSet(endpoint.modelId)) missing.push('modelId');
+  if (endpoint.type === 'vertex-openai' && !isSettingSet(google.VERTEX_OPENAI_LOCATION)) {
+    missing.push('VERTEX_OPENAI_LOCATION');
+  }
+  if (endpoint.type === 'vertex-gemini') {
+    // Extraction uses the chat locations.
+    const name = route === 'vision' ? 'GEMINI_VISION_FALLBACK_LOCATIONS' : 'GEMINI_CHAT_FALLBACK_LOCATIONS';
+    if (!google[name].some(isSettingSet)) missing.push(name);
+  }
+  return missing;
+}
+
+/** Names of the settings RAG needs but doesn't have, checked before signing in to Google. */
+export function missingRagSettings(google: GoogleSettings): string[] {
+  const missing: string[] = GOOGLE_IDENTITY_SETTINGS.filter((name) => !isSettingSet(google[name]));
+  if (!isSettingSet(google.RAG_CORPUS)) missing.push('RAG_CORPUS');
+  if (!isSettingSet(google.RAG_LOCATION)) missing.push('RAG_LOCATION');
+  return missing;
+}
+
+/**
+ * Is this endpoint ready to call? An openai-compatible endpoint needs a model,
+ * a URL and its keys (a key bound to another URL, or unbound, counts as
+ * absent); the keys it resolves are passed on to the call. A Vertex endpoint
+ * needs the Google identity settings, a model and the route's locations.
+ */
+export async function prepareEndpoint(route: RouteName, endpoint: ModelEndpoint, google: GoogleSettings): Promise<EndpointReadiness> {
+  if (endpoint.type !== 'openai-compatible') {
+    const missing = missingVertexSettings(route, endpoint, google);
+    return missing.length ? { ready: false, missing } : { ready: true };
+  }
+  const missing: string[] = [];
+  if (!isSettingSet(endpoint.modelId)) missing.push('modelId');
+  if (!isSettingSet(endpoint.baseUrl)) missing.push('baseUrl');
+  if (missing.length) return { ready: false, missing };
+  const secrets = await resolveEndpointSecrets(endpoint);
+  if (!secrets.apiKey) missing.push('api-key');
+  if (endpoint.useCloudflareAccess) {
+    if (!secrets.cfAccessClientId) missing.push('cf-access-client-id');
+    if (!secrets.cfAccessClientSecret) missing.push('cf-access-client-secret');
+  }
+  if (missing.length) return { ready: false, missing, ...(secrets.bindingMismatch ? { keyBoundToAnotherUrl: true } : {}) };
+  return { ready: true, secrets };
+}
 
 export type RouteSuccess<T> = {
   ok: true;
@@ -355,7 +454,11 @@ export async function runRoute<T>(
   route: RouteName,
   endpoints: ModelEndpoint[],
   attempt: (endpoint: ModelEndpoint, context: AttemptContext) => Promise<T | null>,
-  options: { elapsedBeforeMs?: number } = {},
+  options: {
+    elapsedBeforeMs?: number;
+    /** The readiness step (story A3): runs before each endpoint, inside its deadline. */
+    prepare?: (endpoint: ModelEndpoint) => Promise<EndpointReadiness>;
+  } = {},
 ): Promise<RouteSuccess<T> | RouteFailure> {
   const enabled = endpoints.filter((endpoint) => endpoint.enabled);
   const requestedProvider = enabled[0]?.id || 'none';
@@ -376,16 +479,53 @@ export async function runRoute<T>(
       continue;
     }
 
+    let secrets: EndpointSecrets | undefined;
+    if (options.prepare) {
+      let readiness: EndpointReadiness;
+      try {
+        readiness = await withDeadline(options.prepare(endpoint), remaining, endpoint.id);
+      } catch (error) {
+        const reason = classifyEndpointFailure(endpoint.id, error);
+        reasons.push(reason);
+        console.warn('Model endpoint failed; trying the next one', {
+          route,
+          endpointId: endpoint.id,
+          reason,
+          errorName: error instanceof Error ? error.name : 'unknown',
+        });
+        continue;
+      }
+      if (!readiness.ready) {
+        // Skipped, not called: its unused time carries forward.
+        reasons.push(`${endpoint.id}_not_configured`);
+        console.warn('Model endpoint not configured; skipping', {
+          route,
+          endpointId: endpoint.id,
+          endpointType: endpoint.type,
+          missing: readiness.missing,
+          ...(readiness.keyBoundToAnotherUrl ? { keyBoundToAnotherUrl: true } : {}),
+        });
+        continue;
+      }
+      secrets = readiness.secrets;
+    }
+
     const notes: string[] = [];
     const attemptStart = now();
+    const attemptRemaining = deadline - now();
+    if (attemptRemaining < MIN_ATTEMPT_MS) {
+      reasons.push(`${endpoint.id}_skipped_no_time`);
+      continue;
+    }
     try {
       const result = await withDeadline(
         attempt(endpoint, {
           deadline,
           remainingMs: () => deadline - now(),
           note: (text) => notes.push(text),
+          ...(secrets ? { secrets } : {}),
         }),
-        remaining,
+        attemptRemaining,
         endpoint.id,
       );
       if (result === null || result === undefined) {
@@ -427,11 +567,13 @@ export async function callOpenAICompatibleEndpoint(
   endpoint: ModelEndpoint,
   payload: Record<string, unknown>,
   timeoutMs: number,
+  /** The keys the readiness step already resolved (story A3), so they are read only once. */
+  resolvedSecrets?: EndpointSecrets,
 ): Promise<unknown> {
   if (endpoint.type !== 'openai-compatible' || !endpoint.baseUrl) {
     throw new Error('not an openai-compatible endpoint');
   }
-  const secrets = await resolveEndpointSecrets(endpoint);
+  const secrets = resolvedSecrets || await resolveEndpointSecrets(endpoint);
   const missing = !secrets.apiKey || (endpoint.useCloudflareAccess && (!secrets.cfAccessClientId || !secrets.cfAccessClientSecret));
   if (missing) throw new MissingKeyError(secrets.bindingMismatch ? 'key_url_mismatch' : 'missing_key');
 

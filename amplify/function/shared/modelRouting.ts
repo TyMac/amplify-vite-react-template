@@ -89,14 +89,30 @@ function isOpenAiStyleProvider(provider: string | undefined): boolean {
  * configured timeouts, but the router carries unused time forward, so a fast
  * Lumo failure still leaves most of the budget for Gemma 4, as before.
  */
+/** The Gemini model used when no environment value names one (story A3). */
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+/**
+ * Models Google has retired, and what replaces each (story A3). Applied to the
+ * seeds, the environment overrides and saved routes, so a retired ID is never
+ * called. gemini-2.5-flash-lite was retired on 2026-10-20.
+ */
+export const RETIRED_MODEL_REPLACEMENTS: Readonly<Record<string, string>> = {
+  'gemini-2.5-flash-lite': DEFAULT_GEMINI_MODEL,
+};
+
+export function replaceRetiredModel(modelId: string): string {
+  return Object.prototype.hasOwnProperty.call(RETIRED_MODEL_REPLACEMENTS, modelId) ? RETIRED_MODEL_REPLACEMENTS[modelId] : modelId;
+}
+
 export function buildSeedRoutes(env: Env): Record<RouteName, ModelEndpoint[]> {
   const gemmaModel = String(env.GEMMA4_MAAS_MODEL || 'google/gemma-4-26b-a4b-it-maas');
-  const geminiChatModel = String(env.GEMINI_CHAT_FALLBACK_MODELS || env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite')
+  const geminiChatModel = replaceRetiredModel(String(env.GEMINI_CHAT_FALLBACK_MODELS || env.GEMINI_FALLBACK_MODEL || DEFAULT_GEMINI_MODEL)
     .split(',')
     .map((m) => m.trim())
-    .filter(Boolean)[0] || 'gemini-2.5-flash-lite';
-  const geminiVisionModel = String(env.GEMINI_VISION_FALLBACK_MODEL || env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite');
-  const geminiExtractionModel = String(env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite');
+    .filter(Boolean)[0] || DEFAULT_GEMINI_MODEL);
+  const geminiVisionModel = replaceRetiredModel(String(env.GEMINI_VISION_FALLBACK_MODEL || env.GEMINI_FALLBACK_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL);
+  const geminiExtractionModel = replaceRetiredModel(String(env.GEMINI_FALLBACK_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL);
   const clamp = (value: number, max: number) => Math.max(MIN_ENDPOINT_TIMEOUT_MS, Math.min(Math.floor(value), max));
   const lumoTimeout = clamp(envNumber(env, 'LUMO_CHAT_TIMEOUT_MS', 24000), 24000);
   const gemmaChatTimeout = clamp(envNumber(env, 'GEMMA4_CHAT_TIMEOUT_MS', 20000), 20000);
@@ -172,6 +188,8 @@ export interface ValidationResult {
   ok: boolean;
   errors: string[];
   endpoints: ModelEndpoint[];
+  /** Ids of endpoints whose retired model ID was replaced (story A3). */
+  replacedRetiredModels: string[];
 }
 
 /**
@@ -181,7 +199,7 @@ export interface ValidationResult {
 export function validateRouteEndpoints(route: RouteName, input: unknown, options: ValidationOptions): ValidationResult {
   const errors: string[] = [];
   if (!Array.isArray(input)) {
-    return { ok: false, errors: ['endpoints must be a list'], endpoints: [] };
+    return { ok: false, errors: ['endpoints must be a list'], endpoints: [], replacedRetiredModels: [] };
   }
   if (input.length < 1 || input.length > MAX_ENDPOINTS_PER_ROUTE) {
     errors.push(`a route needs 1 to ${MAX_ENDPOINTS_PER_ROUTE} endpoints`);
@@ -189,6 +207,7 @@ export function validateRouteEndpoints(route: RouteName, input: unknown, options
 
   const seenIds = new Set<string>();
   const endpoints: ModelEndpoint[] = [];
+  const replacedRetiredModels: string[] = [];
   input.slice(0, MAX_ENDPOINTS_PER_ROUTE).forEach((raw, index) => {
     const where = `endpoint ${index + 1}`;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -199,7 +218,9 @@ export function validateRouteEndpoints(route: RouteName, input: unknown, options
     const id = String(value.id ?? '').trim();
     const name = String(value.name ?? '').trim();
     const type = String(value.type ?? '').trim();
-    const modelId = String(value.modelId ?? '').trim();
+    const enteredModelId = String(value.modelId ?? '').trim();
+    const modelId = type === 'openai-compatible' ? enteredModelId : replaceRetiredModel(enteredModelId);
+    if (modelId !== enteredModelId) replacedRetiredModels.push(id);
     const timeoutMs = Number(value.timeoutMs);
     const enabled = value.enabled === true;
     const useCloudflareAccess = value.useCloudflareAccess === true;
@@ -257,7 +278,7 @@ export function validateRouteEndpoints(route: RouteName, input: unknown, options
   }
   void route;
 
-  return { ok: errors.length === 0, errors, endpoints };
+  return { ok: errors.length === 0, errors, endpoints, replacedRetiredModels };
 }
 
 /**
