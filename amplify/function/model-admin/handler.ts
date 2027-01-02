@@ -599,7 +599,7 @@ async function setShowModelLabel(args: Record<string, unknown>, actor: Actor) {
     if (error instanceof VersionConflictError) throw new AdminError(conflict);
     throw error;
   }
-  console.info('Model label switch saved', { show, version: item.version, actorSub: actor.sub });
+  console.info('Model label switch saved', { version: item.version, actorSub: actor.sub });
   return { value: show, version: item.version, saved: true, updatedAt: changedAt, updatedBy: actor.sub, updatedByEmail: actor.email };
 }
 
